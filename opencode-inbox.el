@@ -231,12 +231,34 @@ its attachment as its `opencode-sent-attachment' property."
               ((equal (substring text start end) (alist-get 'text mention))))
     (cons start end)))
 
+(defconst opencode-command-text-key 'emacsCommand
+  "Metadata key of the command line a command sent from Emacs was typed as.
+The service expands a command into a prompt, which keeps the client's
+metadata and nothing else of the command: with this, every opencode.el
+showing the prompt shows the command, and folds what it expanded to.")
+
+(defun opencode-prompt-command (prompt)
+  "Return the command line PROMPT was sent as, such as \"/review HEAD\", or nil.
+PROMPT is a user message of the transcript, or the payload of an inbox
+item: both carry the metadata of the prompt (see
+`opencode-command-text-key').  Nil for a prompt no command made, and for
+the prompt of a command sent by another kind of client, or by an
+opencode.el before it told the command."
+  (let ((command (alist-get opencode-command-text-key (alist-get 'metadata prompt))))
+    (and (stringp command)
+         (string-prefix-p "/" command)
+         (not (string-search "\n" command))
+         command)))
+
 (defun opencode-inbox-payload-text (payload)
   "Return the prompt of user inbox PAYLOAD as `opencode-old-input' returns one.
 Its files, subagents and skills label themselves where the prompt
 mentions them, else after it.  A file read from a URI comes back as
-that URI, read again when sent; one sent inline as its data."
-  (let ((text (or (alist-get 'text payload) ""))
+that URI, read again when sent; one sent inline as its data.  The
+prompt a command made is the command as it was typed (see
+`opencode-prompt-command'): pending, it shows so, and withdrawn, it
+runs again as the command."
+  (let ((text (or (opencode-prompt-command payload) (alist-get 'text payload) ""))
         (attachments nil))
     (dolist (file (alist-get 'files payload))
       (let* ((name (or (alist-get 'name file) "file"))

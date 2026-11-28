@@ -741,8 +741,9 @@ applies, else the model chosen last; one the catalog lacks is skipped."
       (should (equal (alist-get 'metadata (plist-get (car opencode-test-requests) :body))
                      '((thinkingLoss . "ask") (source . "scheduler"))))
       (opencode-session-command "review" "HEAD" :accept-thinking-loss t)
+      ;; A command's prompt tells the command, for every client showing it.
       (should (equal (alist-get 'metadata (plist-get (car opencode-test-requests) :body))
-                     '((thinkingLoss . "accept")))))))
+                     '((thinkingLoss . "accept") (emacsCommand . "/review HEAD")))))))
 
 (ert-deftest opencode-test-transcript-pages ()
   "A transcript spread over pages replays whole; later pages ask by cursor alone."

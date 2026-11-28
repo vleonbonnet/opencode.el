@@ -194,8 +194,9 @@ The fake service answers preflights with `opencode-test-reports'."
       (opencode-test-type-and-send "/review")
       (let ((metadata (alist-get 'metadata (opencode-test-sent-body "/command"))))
         (should (equal (alist-get 'thinkingLoss metadata) "accept"))
-        ;; Besides the key that recognizes the command's prompt.
-        (should (equal (mapcar #'car metadata) (list 'thinkingLoss opencode--command-key)))))))
+        ;; Besides the key that recognizes the command's prompt, and the command as typed.
+        (should (equal (mapcar #'car metadata)
+                       (list 'thinkingLoss opencode--command-key opencode-command-text-key)))))))
 
 (ert-deftest opencode-test-cache-unsupported-service ()
   "A service without the preflight route is never asked again, nor the user."

@@ -1702,6 +1702,37 @@ Input still being typed is lifted out and put back afterwards."
       (setq opencode--last-block-kind 'user)
       (set-marker (process-mark process) (opencode--put-back-input pending)))))
 
+(defun opencode--command-body-key (id)
+  "Return the key of the block folding what the command of prompt ID expanded to."
+  (concat id "/command"))
+
+(defun opencode--write-command-body (id message)
+  "Write what the command of user MESSAGE, prompt ID, expanded to, folded.
+A collapsed notice under the command's line, which expands to the
+prompt the service made of the command, its attachments named: what the
+agent was given.  Written once, where the transcript ends."
+  (unless (opencode-block (opencode--command-body-key id))
+    (let* ((text (opencode--user-message-text message))
+           (lines (length (split-string (string-trim text) "\n")))
+           (command (opencode-prompt-command message))
+           (name (substring command 0 (string-search " " command))))
+      ;; Apart from the command's line, as an answer is; the turn's blocks follow it closely.
+      (opencode-open-block 'notice)
+      (opencode-notice-block (format "Prompt of %s · %d line%s" name lines (if (= lines 1) "" "s"))
+                             text (opencode--command-body-key id))
+      (setq opencode--last-block-kind 'tool))))
+
+(defun opencode--render-user-message (message id)
+  "Render user MESSAGE, prompt ID: a message of the transcript, or an inbox payload.
+A prompt a command made shows as the command was typed, once, what it
+expanded to folded under it (see `opencode-prompt-command'); any
+other shows its text."
+  (if-let* ((command (opencode-prompt-command message)))
+      (progn
+        (opencode--render-user-prompt command id)
+        (opencode--write-command-body id message))
+    (opencode--render-user-prompt (opencode--user-message-text message) id)))
+
 (defun opencode--user-message-text (message)
   "Return the prompt text of user MESSAGE with its attachments named.
 The label of a file read from a file URI, and of a subagent mention,
@@ -1880,7 +1911,7 @@ error face unless the job completed; any other message is a notice."
         (id (alist-get 'id message)))
     (pcase (alist-get 'type message)
       ("user"
-       (opencode--render-user-prompt (opencode--user-message-text message) id))
+       (opencode--render-user-message message id))
       ("assistant"
        (opencode--render-assistant-content message open)
        (opencode--note-message-start id (alist-get 'created (alist-get 'time message)))
@@ -2280,7 +2311,7 @@ the hooks of a finished call, as the call did end live."
   (let ((payload (alist-get 'payload item)))
     (pcase (alist-get 'type item)
       ("user"
-       (opencode--render-user-prompt (opencode--user-message-text payload) id))
+       (opencode--render-user-message payload id))
       ("synthetic"
        (opencode-before-prompt
          (opencode--render-synthetic id (alist-get 'description payload)
@@ -2289,10 +2320,13 @@ the hooks of a finished call, as the call did end live."
 (defun opencode--event-inbox (event)
   "Handle the `session.inbox.*' EVENT.
 A prompt typed here at an idle session is already shown, and gets its
-message ID once delivered.  Other items, such as prompts from other
-clients, commands' prompts, prompts sent here while a turn ran and
-background job notifications, are shown once delivered: that is where
-the transcript places them.  Until then, prompts show as pending (see
+message ID once delivered.  So is a command typed here: its line is the
+prompt, and what the service expanded it to is folded under it once
+delivered, never shown as a second prompt (see
+`opencode--write-command-body').  Other items, such as prompts from
+other clients, prompts sent here while a turn ran and background job
+notifications, are shown once delivered: that is where the transcript
+places them.  Until then, prompts show as pending (see
 `opencode-inbox-update'), and the delivery moves them into the
 transcript."
   (opencode--on-session-event event
@@ -2309,6 +2343,7 @@ transcript."
         ("session.inbox.delivered"
          (let* ((own (gethash id opencode--own-inputs))
                 (shown (and own (opencode--input-shown-p id)))
+                (typed (opencode--command-shown-p id))
                 (entry (opencode-inbox-leave id 'delivered))
                 (item (plist-get entry :item))
                 ;; Prompts and notes become messages named after the item.
@@ -2318,7 +2353,12 @@ transcript."
            (when (and item (not shown) (not (opencode--message-known-p id)))
              (opencode-call-preserving-viewport
               (current-buffer)
-              (lambda () (opencode--render-inbox-item id item))))
+              (lambda ()
+                (if (and typed (opencode-prompt-command (alist-get 'payload item)))
+                    ;; Its line shows where it was typed: only what it expanded to is written.
+                    (opencode-before-prompt
+                      (opencode--write-command-body id (alist-get 'payload item)))
+                  (opencode--render-inbox-item id item)))))
            (when appended
              (opencode--note-message id))))
         ("session.inbox.cancelled"
@@ -2343,6 +2383,16 @@ reload erases it; one typed while a turn ran shows once delivered."
               (start (plist-get entry :start)))
     (and (markerp start) (eq (marker-buffer start) (current-buffer))
          (not (plist-get entry :command)))))
+
+(defun opencode--command-shown-p (id)
+  "Return non-nil when the transcript shows the command typed here that made prompt ID.
+Its line, where it was typed, until a reload erases it (see
+`opencode--claim-command-prompt')."
+  (when-let* ((entry (gethash id (opencode--sent-input-table)))
+              ((plist-get entry :command))
+              (start (plist-get entry :start)))
+    (and (markerp start) (eq (marker-buffer start) (current-buffer))
+         (< start (plist-get entry :end)))))
 
 (defun opencode--restore-withdrawn (id text)
   "Give TEXT, the prompt ID withdrawn from the inbox, back to be edited.
@@ -3198,15 +3248,25 @@ it."
   "Run slash command NAME with ARGUMENTS text in this session.
 METADATA and ACCEPT-THINKING-LOSS are attached to the command's prompt,
 THEN and ELSE run, as for `opencode-session-send'.  The service gives
-the prompt a command makes an ID of its own and expands its text, so
-it is rendered once delivered, like a prompt of another client; REGION,
-a cons (START . END) of the text showing the command, gets that ID too.
-The command's prompt is recognized by a correlation key Emacs adds to
-METADATA, which the service passes on to it.  An archived session is
-restored from the archive first, as for `opencode-session-send'."
+the prompt a command makes an ID of its own and expands its text.  The
+command shows once all the same: its line, as typed, is added to
+METADATA, which the service passes on to the prompt, so that the prompt
+shows as the command wherever it is rendered, what it expanded to
+folded under it (see `opencode--render-user-message').  REGION, a cons
+\(START . END) of the text showing the command where it was typed, gets
+the prompt's ID, and stands for the prompt: only what it expanded to is
+written once delivered.  Without REGION, the prompt is rendered once
+delivered, like a prompt of another client.  The command's prompt is
+recognized by a correlation key Emacs adds to METADATA too.  An
+archived session is restored from the archive first, as for
+`opencode-session-send'."
   (let* ((key (and region (opencode-generate-id "cmd_")))
+         (line (string-trim-right (concat "/" name (if (string-empty-p (or arguments "")) "" " ") arguments)))
          (metadata (opencode-thinking-metadata
-                    (if key (append metadata `((,opencode--command-key . ,key))) metadata)
+                    (append metadata
+                            (and key `((,opencode--command-key . ,key)))
+                            (and (not (string-search "\n" line))
+                                 `((,opencode-command-text-key . ,(substring-no-properties line)))))
                     accept-thinking-loss)))
     (opencode-dismiss-turn-notifications)
     (when key

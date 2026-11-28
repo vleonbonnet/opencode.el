@@ -651,7 +651,9 @@ its ID, so cuts follow the conversation."
           (should (zerop (hash-table-count (opencode--sent-input-table)))))))))
 
 (ert-deftest opencode-test-typed-command-gets-its-prompt-id ()
-  "A slash command's input gets the ID of the prompt the service made for it."
+  "A slash command's input gets the ID of the prompt the service made for it, and shows once.
+The line typed is the prompt; what the service expanded it to is folded
+under it, never a second prompt."
   (opencode-test-with-server
     (let ((session (opencode-test-scenario "text")))
       (with-current-buffer (opencode-test-open-empty session)
@@ -659,18 +661,129 @@ its ID, so cuts follow the conversation."
         (let* ((metadata (alist-get 'metadata (car (opencode-test-requests-to 'post "/command"))))
                (key (alist-get opencode--command-key metadata)))
           (should (stringp key))
+          ;; The prompt tells the command as typed.
+          (should (equal (alist-get opencode-command-text-key metadata) "/review HEAD"))
           ;; Another client's prompt does not claim it.
           (opencode-test-dispatch (opencode-test-inbox-events session "msg_other" "from the TUI"))
           (should-not (opencode-message-at (opencode-test-find "/review HEAD")))
           (opencode-test-dispatch
-           (opencode-test-inbox-events session "msg_review" "Review the changes of HEAD" metadata))
+           (opencode-test-inbox-events session "msg_review" "Review the changes of HEAD\nand say what you think"
+                                       metadata))
           (should (equal (opencode-message-at (opencode-test-find "/review HEAD")) "msg_review"))
-          ;; The prompt the command expanded to shows too, as replay shows it.
-          (should (equal (opencode-message-at (opencode-test-find "Review the changes")) "msg_review"))
+          ;; Once: the line typed, then what it expanded to, folded.
+          (should (= (how-many "/review HEAD" (point-min) (point-max)) 1))
+          (should-not (string-search "Review the changes" (buffer-string)))
+          (let ((body (opencode-block "msg_review/command")))
+            (should body)
+            (should (equal (opencode-test-summary-text body) "Prompt of /review · 2 lines"))
+            (should (< (opencode-test-find "/review HEAD") (overlay-start body)))
+            (should (equal (opencode-message-at (overlay-start body)) "msg_review"))
+            ;; It opens on the prompt the agent was given.
+            (opencode-expand-block body)
+            (should (string-search "Review the changes of HEAD\nand say what you think" (buffer-string)))
+            (opencode-collapse-block body))
           (opencode-test-turn session "started")
           (opencode-test-answer session "msg_review_answer" "Looks fine.")
           (should (equal (opencode--message-boundary (opencode-test-find "/review HEAD")) "msg_review_answer"))
-          (should (zerop (hash-table-count (opencode--sent-input-table)))))))))
+          (should (zerop (hash-table-count (opencode--sent-input-table))))
+          ;; Opened afresh, the same: the command, once, its prompt folded.
+          (let ((text (opencode-test-text (current-buffer)))
+                (opencode-test-routes
+                 (cons (list 'get "/message\\'"
+                             (lambda (_)
+                               `((data ,(opencode-test-prompt "msg_other" "from the TUI")
+                                       ((id . "msg_review") (type . "user") (time (created . 1))
+                                        (text . "Review the changes of HEAD\nand say what you think")
+                                        (metadata . ,metadata))
+                                       ,(opencode-test-step "msg_review_answer"
+                                                            '((type . "text") (text . "Looks fine."))))
+                                 (cursor))))
+                       opencode-test-routes)))
+            (opencode-session-reload)
+            (should (= (how-many "/review HEAD" (point-min) (point-max)) 1))
+            (should (opencode-block "msg_review/command"))
+            (should-not (string-search "Review the changes" (buffer-string)))
+            ;; In the conversation's order, the other client's prompt first.
+            (should (string-prefix-p "> from the TUI\n\n> /review HEAD\n\nPrompt of /review · 2 lines\n\nLooks fine."
+                                     (opencode-test-text (current-buffer))))
+            (should (string-prefix-p "> /review HEAD\n\n> from the TUI\n\nPrompt of /review · 2 lines\n\nLooks fine."
+                                     text))))))))
+
+(ert-deftest opencode-test-typed-command-reloads-alike ()
+  "A command typed at an idle session shows as a buffer opened afresh shows it."
+  (opencode-test-with-server
+    (let ((session (opencode-test-scenario "text")))
+      (with-current-buffer (opencode-test-open-empty session)
+        (opencode-test-send-typed "/review HEAD")
+        (let ((metadata (alist-get 'metadata (car (opencode-test-requests-to 'post "/command")))))
+          (opencode-test-dispatch
+           (opencode-test-inbox-events session "msg_review" "Review the changes of HEAD" metadata))
+          (opencode-test-turn session "started")
+          (opencode-test-answer session "msg_review_answer" "Looks fine.")
+          (let ((text (opencode-test-text (current-buffer)))
+                (opencode-test-routes
+                 (cons (list 'get "/message\\'"
+                             (lambda (_)
+                               `((data ((id . "msg_review") (type . "user") (time (created . 1))
+                                        (text . "Review the changes of HEAD") (metadata . ,metadata))
+                                       ,(opencode-test-step "msg_review_answer"
+                                                            '((type . "text") (text . "Looks fine."))))
+                                 (cursor))))
+                       opencode-test-routes)))
+            (should (equal text "> /review HEAD\n\nPrompt of /review · 1 line\n\nLooks fine."))
+            (opencode-session-reload)
+            (should (string-prefix-p text (opencode-test-text (current-buffer))))))))))
+
+(ert-deftest opencode-test-command-of-another-client-shown-once ()
+  "A command another opencode.el sent shows as the command, what it expanded to folded.
+One sent by a client telling no command shows the prompt it expanded to, as before."
+  (opencode-test-with-server
+    (let ((session (opencode-test-scenario "text")))
+      (with-current-buffer (opencode-test-open-empty session)
+        (opencode-test-dispatch
+         (opencode-test-inbox-events session "msg_theirs" "Review the changes of main"
+                                     '((emacsCommand . "/review main") (emacsCommandID . "cmd_elsewhere"))))
+        (should (= (how-many "/review main" (point-min) (point-max)) 1))
+        (should (equal (opencode-message-at (opencode-test-find "/review main")) "msg_theirs"))
+        (should (get-text-property (opencode-test-find "/review main") 'opencode-prompt))
+        (should-not (string-search "Review the changes of main" (buffer-string)))
+        (should (equal (opencode-test-summary-text (opencode-block "msg_theirs/command"))
+                       "Prompt of /review · 1 line"))
+        ;; The line quoted is the command, to run again.
+        (should (equal (substring-no-properties (opencode-old-input (opencode-test-find "/review main")))
+                       "/review main"))
+        ;; A client telling nothing of the command: its prompt, as it is.
+        (opencode-test-dispatch (opencode-test-inbox-events session "msg_tui" "Review the changes of dev"))
+        (should (get-text-property (opencode-test-find "Review the changes of dev") 'opencode-prompt))
+        (should-not (opencode-block "msg_tui/command"))
+        ;; What is no command line counts for none.
+        (opencode-test-dispatch
+         (opencode-test-inbox-events session "msg_odd" "Plain words" '((emacsCommand . "review\nall"))))
+        (should (get-text-property (opencode-test-find "Plain words") 'opencode-prompt))
+        (should-not (opencode-block "msg_odd/command"))))))
+
+(ert-deftest opencode-test-command-during-a-turn-shown-once ()
+  "A command typed while a turn runs keeps its line; its prompt folds where it is delivered."
+  (opencode-test-with-server
+    (let ((session (opencode-test-scenario "text")))
+      (with-current-buffer (opencode-test-open-empty session)
+        (opencode-test-dispatch (opencode-test-inbox-events session "msg_first" "Start"))
+        (opencode-test-turn session "started")
+        (opencode-test-send-typed "/review HEAD")
+        (let ((metadata (alist-get 'metadata (car (opencode-test-requests-to 'post "/command")))))
+          ;; Admitted, it waits: pending as the command, not as what it expanded to.
+          (opencode-test-dispatch
+           (list (car (opencode-test-inbox-events session "msg_review" "Review the changes of HEAD" metadata))))
+          (should (equal (opencode-inbox--text (opencode-inbox-entry "msg_review")) "/review HEAD"))
+          (opencode-test-answer session "msg_first_answer" "Working on it.")
+          (opencode-test-dispatch
+           (cdr (opencode-test-inbox-events session "msg_review" "Review the changes of HEAD" metadata)))
+          (should (= (how-many "/review HEAD" (point-min) (point-max)) 1))
+          (should-not (string-search "Review the changes" (buffer-string)))
+          (should (equal (opencode-message-at (opencode-test-find "/review HEAD")) "msg_review"))
+          ;; Folded where the conversation places the prompt: after the answer.
+          (should (< (opencode-test-find "Working on it.")
+                     (overlay-start (opencode-block "msg_review/command")))))))))
 
 (ert-deftest opencode-test-command-without-prompt-forgotten ()
   "A command whose prompt never comes, as one running a subagent, is forgotten in time."
