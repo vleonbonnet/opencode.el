@@ -1528,6 +1528,58 @@ moves past it with the points following output."
               (set-marker limit nil)
               (set-marker complete-end nil))))))))
 
+(defun opencode-render-tables-between (start end)
+  "Render the Markdown tables written between START and END; return the new END.
+For text written inside a rendered transcript, as an expanded block's
+is (see `opencode-insert-output-at'), which the scan of an answer as it
+streams never reaches.  A table is a run of lines starting with a pipe,
+the second its delimiter row: found by its lines rather than by the
+parser, for which a table goes on over the lines of whatever follows the
+text, as a block's summary.  Each is given to
+`opencode-render-table-function'.  The stream's markers at END, the
+process mark among them, stay after what rendering writes, and so do the
+points following output."
+  (let* ((process (get-buffer-process (current-buffer)))
+         (stop (copy-marker end t))
+         (markers (seq-filter
+                   (lambda (marker)
+                     (and (markerp marker)
+                          (eq (marker-buffer marker) (current-buffer))
+                          (= end (marker-position marker))))
+                   (list (and process (process-mark process))
+                         opencode-last-response-start
+                         opencode--table-scan-marker
+                         opencode-synced-end)))
+         (inhibit-read-only t)
+         (inhibit-field-text-motion t))
+    (unwind-protect
+        (opencode-keeping-followers
+          (save-excursion
+            (goto-char start)
+            (while (< (point) stop)
+              (if (and (looking-at-p "[ \t]*|")
+                       (save-excursion
+                         (forward-line 1)
+                         (and (< (point) stop) (looking-at-p "[ \t]*|?[ \t]*:?-+[ \t]*[|:]"))))
+                  (let ((table-start (point))
+                        (next (make-marker)))
+                    (while (and (< (point) stop) (looking-at-p "[ \t]*|"))
+                      (forward-line 1))
+                    (set-marker next (min (point) stop))
+                    (set-marker-insertion-type next t)
+                    (unwind-protect
+                        (progn
+                          (funcall opencode-render-table-function table-start (marker-position next))
+                          (goto-char next))
+                      (set-marker next nil)))
+                (forward-line 1))))
+          (dolist (marker markers)
+            (if (and process (eq marker (process-mark process)))
+                (opencode-move-pmark (marker-position stop))
+              (set-marker marker stop)))
+          (marker-position stop))
+      (set-marker stop nil))))
+
 (defun opencode--rerender-tables (&rest _)
   "Reflow rendered tables after a window resize, keeping the stream markers.
 Markers are restored by their distance from the end of the buffer, which

@@ -399,6 +399,21 @@ A call the program makes asks its permission from the program's =execute= call, 
 
 A program that throws still ends its call as a success, the failure in =metadata.error=, so its block takes the error face from that too, and counts as failed in its group.
 
+* Results shown open
+
+A tool may return what the user is to read: a list its package keeps, a table.  A block shows a call collapsed, and its expansion shows the call's arguments and raw output, which the user must open.  =opencode-tool-result-functions= lets a package say what one tool's call shows as its result: a function of the call's block data, returning text, or nil for a call shown as any other.
+
+| Choice                         | Built                                                                                                                                      | Why                                                                                                                              |
+|--------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------|
+| What the function gets         | the block's data: =:tool=, =:input=, =:status=, =:key=, with =:output= and =:metadata= for a call made directly, and =:child= for a call of a code mode program | a program's call reports neither output nor metadata, so a function may have to answer from what its package knows                |
+| Where it shows                 | as the call's expansion, in place of the arguments and the output; a program's call under its line, in the program's block                 | the place of the call, drawn by what draws every expansion: rendering equals replay                                              |
+| Open                           | the block expands as the result comes to show, live or once a transcript is written (=opencode--settle-results=, =opencode-open-replayed-programs=) | the user reads it without a key                                                                                                  |
+| In earlier turns               | it stays open: neither closed with its turn (=opencode--close-programs=) nor taken by a group (=opencode--groupable-p=)                    | it is text of the conversation, as an answer is, and is quoted from in later prompts                                             |
+| Closed by hand                 | it stays closed while the function returns the same: only a result coming to show opens a block                                            | drawing again must not undo what the user did                                                                                    |
+| A result that changes          | =opencode-refresh-tool-blocks= draws the calls again; one returning nothing more is a call as any other, closed and grouped with its turn  | a package answering from its own state says when it changed; the service tells nothing of it                                     |
+| Tables                         | rendered as an answer's (=opencode-render-tables-between=), found by their lines                                                           | the scan of streamed text never reaches an expansion; the parser reads the block's summary lines after a table as rows of it     |
+| A function that fails          | reported in the echo area, the call shown as any other                                                                                     | a package's fault must not keep a block from showing                                                                             |
+
 =opencode-permission-replied-functions= tells packages of an answer given in Emacs once the service took it, with the request, which carries the call's input (=:input=), so that a package can record what was refused and why whether a program or the model made the call. The service's =permission.replied= event carries no message, so answers from other clients are not reported.
 
 * Edits only from live turns

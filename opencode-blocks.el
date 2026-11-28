@@ -79,6 +79,29 @@ read as Markdown unless marked with `opencode-fontify-as'."
   :type '(alist :key-type string :value-type function)
   :group 'opencode)
 
+(defcustom opencode-tool-result-functions nil
+  "Alist of tool names and functions showing what their calls returned.
+Each function receives the data of a call's block, a plist, in the
+buffer of its session: :tool, :input and :status, with :output and
+:metadata as far as the service reported them, and :key, the call's
+ID; for a call a code mode program made, which reports neither output
+nor metadata, :key is the program's and :child the call's place among
+its calls.  It returns the text the call shows as its result once it
+completed, or nil to show the call as any other.
+
+A call that shows a result shows it open, in place of its usual
+expansion, and stays open in earlier turns: it is neither collapsed
+with its turn nor gathered in a group.  A call of a code mode program
+shows it under its line in the program's block, which stays open with
+it.  The text is read as Markdown unless marked with
+`opencode-fontify-as'.
+
+A function may answer from what its package knows rather than from the
+call alone; `opencode-refresh-tool-blocks' then draws the calls again
+once that changed."
+  :type '(alist :key-type string :value-type function)
+  :group 'opencode)
+
 (defcustom opencode-show-tool-output nil
   "When non-nil, write the output of finished tools below their summary."
   :type 'boolean
@@ -260,6 +283,23 @@ showing."
         (funcall function input)
       (error
        (message "OpenCode %s description failed: %s" tool
+                (truncate-string-to-width (error-message-string err) 200 nil nil "…"))
+       nil))))
+
+(defun opencode-tool-result (data)
+  "Return the text tool block DATA shows open as what its call returned, or nil.
+The function of `opencode-tool-result-functions' for its tool gives it,
+once the call completed; one that fails gives nothing, and the call
+shows as any other."
+  (when-let* (((eq (plist-get data :type) 'tool))
+              (function (alist-get (plist-get data :tool) opencode-tool-result-functions nil nil #'equal))
+              ((equal (plist-get data :status) "completed"))
+              ((not (eq (plist-get data :child) 'program))))
+    (condition-case err
+        (let ((text (funcall function data)))
+          (and (stringp text) (not (string-blank-p text)) text))
+      (error
+       (message "OpenCode %s result failed: %s" (plist-get data :tool)
                 (truncate-string-to-width (error-message-string err) 200 nil nil "…"))
        nil))))
 
@@ -715,21 +755,25 @@ Each is (SET ANCHOR), SET a function of a position putting it back."
       (funcall set position))))
 
 (defun opencode--close-programs (from to)
-  "Collapse the code mode blocks between FROM and TO, a turn becoming an earlier one."
+  "Collapse the code mode blocks between FROM and TO, a turn becoming an earlier one.
+But one showing open what a call of its returned, which stays."
   (dolist (overlay (opencode-tool-blocks))
     (when (and (overlay-get overlay 'opencode-expanded)
                (<= from (overlay-start overlay)) (< (overlay-start overlay) to)
-               (opencode-execute-container-p (opencode-block-data overlay)))
+               (opencode-execute-container-p (opencode-block-data overlay))
+               (not (opencode-block-shows-result-p overlay)))
       (opencode-collapse-block overlay))))
 
 (defun opencode-open-replayed-programs ()
   "Expand the code mode blocks of the latest turn written from the service.
 A transcript is written collapsed; those of its latest turn show as
-they did live."
+they did live, and so do the calls showing open what they returned, of
+any turn."
   (dolist (overlay (opencode-tool-blocks))
     (when (overlay-get overlay 'opencode-open-pending)
       (overlay-put overlay 'opencode-open-pending nil)
-      (when (and (null (opencode--earlier-turn (overlay-start overlay)))
+      (when (and (or (null (opencode--earlier-turn (overlay-start overlay)))
+                     (opencode-block-shows-result-p overlay))
                  (not (overlay-get overlay 'opencode-group)))
         (opencode-call-preserving-viewport (current-buffer)
                                            (lambda () (opencode-expand-block overlay)))))))
@@ -959,16 +1003,72 @@ A notice's summary is given once, as it is written."
                (opencode-tool-collapsed-summary data)))
       ('group (opencode-group-summary (plist-get data :members))))))
 
+(defun opencode--results-shown (data)
+  "Return what tool block DATA shows open as returned by its calls, or nil.
+For a code mode program, the keys of its calls that show a result; for
+any other call, t when it shows one (see `opencode-tool-result')."
+  (when (and (eq (plist-get data :type) 'tool) opencode-tool-result-functions)
+    (if (opencode-execute-container-p data)
+        (when (opencode-block-calls-p data (mapcar #'car opencode-tool-result-functions))
+          (seq-keep (lambda (child) (and (opencode-tool-result child) (plist-get child :child)))
+                    (opencode-execute-children data)))
+      (and (opencode-tool-result data) t))))
+
+(defun opencode-block-shows-result-p (overlay)
+  "Return non-nil when block OVERLAY shows open what a call of its returned.
+Such a block stays open in earlier turns, and joins no group."
+  (overlay-get overlay 'opencode-results-shown))
+
+(defun opencode--note-results (overlay)
+  "Note on block OVERLAY what its calls show open as their results.
+Return non-nil when that changed since it was last noted, as (NOW
+. BEFORE).  A program's calls that show one are among its children
+drawn expanded from then on, those that did and no longer do not."
+  (unless (or (opencode-group-p overlay) (overlay-get overlay 'opencode-parent))
+    (let ((now (opencode--results-shown (opencode-block-data overlay)))
+          (before (overlay-get overlay 'opencode-results-shown)))
+      (unless (equal now before)
+        (overlay-put overlay 'opencode-results-shown now)
+        (when (or (consp now) (consp before))
+          (overlay-put overlay 'opencode-open-children
+                       (seq-union (and (consp now) now)
+                                  (seq-difference (overlay-get overlay 'opencode-open-children)
+                                                  (and (consp before) before)))))
+        (cons now before)))))
+
+(defun opencode--settle-results (overlay change)
+  "Open or close block OVERLAY as CHANGE, of `opencode--note-results', tells.
+A result that came to show opens the block, once a transcript being
+written is whole (see `opencode-open-replayed-programs'); when none
+shows any more, a program of an earlier turn closes, as its turn did,
+and any other call closes.  A change of what a function answers alone
+never opens a block the user closed."
+  (when change
+    (cond
+     ((car change)
+      (if (bound-and-true-p opencode--replaying)
+          (overlay-put overlay 'opencode-open-pending t)
+        (opencode-expand-block overlay)))
+     ((and (overlay-get overlay 'opencode-expanded)
+           (not (bound-and-true-p opencode--replaying))
+           (or (not (opencode-execute-container-p (opencode-block-data overlay)))
+               (opencode--earlier-turn (overlay-start overlay))))
+      (opencode-collapse-block overlay)))))
+
 (defun opencode-refresh-block (overlay)
   "Redraw OVERLAY's summary, colors and expanded content after its data changed.
 A block of an earlier turn that becomes able to join a group, or no
-longer is, groups its turn's blocks anew (see `opencode-group-runs')."
+longer is, groups its turn's blocks anew (see `opencode-group-runs').
+A call whose result comes to show opens (see
+`opencode-tool-result-functions')."
   (when (and (overlayp overlay) (overlay-buffer overlay))
-    (let ((data (opencode-block-data overlay)))
+    (let ((data (opencode-block-data overlay))
+          (results (opencode--note-results overlay)))
       (when-let* ((summary (opencode-block-summary overlay)))
         (opencode-replace-summary overlay summary))
       (opencode-style-block overlay (opencode-block-face data))
       (opencode--refresh-expanded overlay)
+      (opencode--settle-results overlay results)
       (unless (eq (plist-get data :type) 'group)
         (opencode--regroup-after-change overlay)))))
 
@@ -1086,6 +1186,9 @@ Each receives the block data and returns a string, or nil to defer.")
                (input (plist-get data :input))
                (output (plist-get data :output)))
            (cond
+            ;; What its call returned, when its package shows it: its tables drawn as an answer's.
+            ((when-let* ((result (opencode-tool-result data)))
+               (propertize result 'opencode-tables t)))
             ((plist-get data :child) (opencode-child-content data))
             ;; Its children's lines, which become blocks once written.
             ((opencode-execute-container-p data)
@@ -1124,6 +1227,9 @@ code mode program's lines become its child blocks."
              ;; Exclude output later inserted at either boundary.
              (content-overlay (make-overlay position end nil t nil))
              (margin (concat (opencode-margin face) (and indent (concat indent "  ")))))
+        ;; A renderer may write its table anew from where it starts, the overlay's own start.
+        (when (text-property-any 0 (length content) 'opencode-tables t content)
+          (move-overlay content-overlay position (opencode-render-tables-between position end)))
         (overlay-put content-overlay 'evaporate t)
         ;; Own the margin, or a tight following block would lend its own.
         (overlay-put content-overlay 'line-prefix margin)
@@ -1482,13 +1588,16 @@ KEY, when given, identifies the block."
 (defun opencode--groupable-p (overlay)
   "Return non-nil when block OVERLAY may join a group of an earlier turn.
 It may once done: a tool call finished and waiting on nobody, reasoning
-ended, a notice; never a group."
+ended, a notice; never a group, nor a call showing open what it
+returned (see `opencode-tool-result-functions')."
   (when (and (overlay-buffer overlay) (overlay-get overlay 'opencode-collapsible))
     (let ((data (opencode-block-data overlay)))
       (pcase (plist-get data :type)
         ('tool (and (member (plist-get data :status) '("completed" "error"))
                     (not (equal (plist-get data :job-state) "running"))
-                    (not (plist-get data :waiting))))
+                    (not (plist-get data :waiting))
+                    ;; What it returned shows, as text of the conversation.
+                    (not (opencode-block-shows-result-p overlay))))
         ('reasoning (plist-get data :ended))
         ('notice t)))))
 
