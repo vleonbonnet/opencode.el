@@ -221,9 +221,11 @@ every glyph keeping its width."
                         'mouse-face icon-face 'opencode-box t))))
 
 (defun opencode--generic-tool-description (input)
-  "Describe INPUT by its only value, or by its number of arguments."
+  "Describe INPUT by its only value, or by its number of arguments.
+The value shows as `opencode--input-value-text' writes it: a list or an
+object as JSON, as an expanded call shows its arguments."
   (if (= 1 (length input))
-      (format "%s" (cdar input))
+      (opencode--input-value-text (cdar input))
     (format "[%d args]" (length input))))
 
 (defun opencode--patch-description (patch-text)
@@ -1151,10 +1153,12 @@ the diff it reports."
       ("webfetch" (format "webfetch %s" .url))
       ("execute" (opencode-execute-program input))
       (_ (if (= 1 (length input))
-             (let ((value (format "%s" (cdar input))))
+             (let ((value (opencode--input-value-text (cdar input))))
                (format "%s%s%s" tool (if (string-search "\n" value) "\n" " ") value))
            (concat tool " ["
-                   (mapconcat (lambda (pair) (format "%s=%s" (car pair) (cdr pair))) input ", ")
+                   (mapconcat (lambda (pair)
+                                (format "%s=%s" (car pair) (opencode--input-value-text (cdr pair))))
+                              input ", ")
                    "]"))))))
 
 (defvar opencode-block-content-functions nil

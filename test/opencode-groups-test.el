@@ -665,6 +665,26 @@ As a renderer replacing a table by its rendering does."
               (opencode-test-dispatch (opencode-test-inbox-events id "msg_g02u" "Question 2"))
               (should (< (opencode-test-find "WHOLE") (opencode-test-find "Question 2"))))))))))
 
+(ert-deftest opencode-test-structured-argument-described ()
+  "A call whose only argument is a list or an object is described by its JSON, not as Lisp."
+  (let ((items '((items ((id . 41) (title . "Fix the cache")) ((id . 42) (title . "Ship"))))))
+    (should (equal (opencode-tool-description "lists_set" items)
+                   "[{\"id\":41,\"title\":\"Fix the cache\"},{\"id\":42,\"title\":\"Ship\"}]"))
+    (should (equal (opencode-tool-description "lists_set" '((name . "U1"))) "U1"))
+    (should (equal (opencode-tool-description "lists_set" '((count . 3))) "3"))
+    (should (equal (opencode-tool-description "lists_set" '((review . t) (count . 3))) "[2 args]"))
+    ;; So does the line of a call a program made, and a call shown in full.
+    (let ((line (substring-no-properties
+                 (opencode--summary-text
+                  (opencode-child-summary (list :type 'tool :child 0 :tool "lists_set" :path "lists.set"
+                                                :status "completed" :input items))))))
+      (should (string-search "[{\"id\":41," line))
+      (should-not (string-search "(id . 41)" line)))
+    (should (equal (opencode-format-tool-call "lists_set" items)
+                   "lists_set [{\"id\":41,\"title\":\"Fix the cache\"},{\"id\":42,\"title\":\"Ship\"}]"))
+    (should (equal (opencode-format-tool-call "lists_set" (append items '((review . t))))
+                   "lists_set [items=[{\"id\":41,\"title\":\"Fix the cache\"},{\"id\":42,\"title\":\"Ship\"}], review=true]"))))
+
 (defun opencode-test-program-transcript ()
   "Return a transcript whose latest turn runs the program of `opencode-test-program-content'."
   (append (opencode-test-group-turn 1)
