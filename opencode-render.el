@@ -1580,11 +1580,40 @@ points following output."
           (marker-position stop))
       (set-marker stop nil))))
 
+(defun opencode-call-keeping-extents (function)
+  "Call FUNCTION, which may write text anew, keeping the overlays that hold it.
+Those whose property `opencode-keep-extent' is non-nil, as the overlay
+of a block's expansion.  A table laid out again is deleted and written
+anew where it began.  An overlay that began or ended with it, made to
+leave out what is inserted at its ends, would leave the new table out,
+and, emptied, evaporate: its block would no longer know its expansion,
+which then stays when the block closes and shows twice when it opens.
+Each such overlay covers afterwards what was written between its ends,
+which must begin after and end before any other text written anew."
+  (let ((kept (seq-keep
+               (lambda (overlay)
+                 (when (overlay-get overlay 'opencode-keep-extent)
+                   (prog1 (list overlay
+                                (copy-marker (overlay-start overlay))
+                                (copy-marker (overlay-end overlay) t)
+                                (overlay-get overlay 'evaporate))
+                     (overlay-put overlay 'evaporate nil))))
+               (overlays-in (point-min) (point-max)))))
+    (unwind-protect
+        (funcall function)
+      (pcase-dolist (`(,overlay ,start ,end ,evaporate) kept)
+        (when (overlay-buffer overlay)
+          (move-overlay overlay start end)
+          (overlay-put overlay 'evaporate evaporate))
+        (set-marker start nil)
+        (set-marker end nil)))))
+
 (defun opencode--rerender-tables (&rest _)
   "Reflow rendered tables after a window resize, keeping the stream markers.
 Markers are restored by their distance from the end of the buffer, which
 a change before them does not alter, and so are the points following
-output."
+output.  The expansions of blocks keep the tables they hold (see
+`opencode-call-keeping-extents')."
   (when opencode-rerender-tables-function
     (let* ((process (get-buffer-process (current-buffer)))
            (markers (delq nil (list (and process (process-mark process))
@@ -1592,7 +1621,7 @@ output."
            (distances (mapcar (lambda (marker) (- (point-max) marker)) markers)))
       (opencode-keeping-followers
         (let ((inhibit-read-only t))
-          (funcall opencode-rerender-tables-function)))
+          (opencode-call-keeping-extents opencode-rerender-tables-function)))
       (cl-mapc (lambda (marker distance)
                  (if (and process (eq marker (process-mark process)))
                      (opencode-move-pmark (- (point-max) distance))

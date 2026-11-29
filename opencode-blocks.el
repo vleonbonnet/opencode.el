@@ -1235,6 +1235,8 @@ code mode program's lines become its child blocks."
         (when (text-property-any 0 (length content) 'opencode-tables t content)
           (move-overlay content-overlay position (opencode-render-tables-between position end)))
         (overlay-put content-overlay 'evaporate t)
+        ;; A table of its laid out again is its text still (see `opencode-call-keeping-extents').
+        (overlay-put content-overlay 'opencode-keep-extent t)
         ;; Own the margin, or a tight following block would lend its own.
         (overlay-put content-overlay 'line-prefix margin)
         (overlay-put content-overlay 'wrap-prefix margin)

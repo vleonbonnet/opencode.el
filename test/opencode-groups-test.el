@@ -613,6 +613,15 @@ The second turn has a file read and a shell command after its program."
             (should-not (overlay-get block 'opencode-expanded))
             (should (overlay-get block 'opencode-group))))))))
 
+(defun opencode-test-count (needle text)
+  "Return how many times NEEDLE occurs in TEXT."
+  (let ((count 0)
+        (start 0))
+    (while (setq start (string-search needle text start))
+      (setq count (1+ count)
+            start (+ start (length needle))))
+    count))
+
 (defun opencode-test-rewrite-table (beg end)
   "Write the table between BEG and END anew from BEG, its cells in capitals.
 As a renderer replacing a table by its rendering does."
@@ -664,6 +673,85 @@ As a renderer replacing a table by its rendering does."
               ;; What follows it is written after it.
               (opencode-test-dispatch (opencode-test-inbox-events id "msg_g02u" "Question 2"))
               (should (< (opencode-test-find "WHOLE") (opencode-test-find "Question 2"))))))))))
+
+(defun opencode-test-mark-table (beg end)
+  "Mark the table between BEG and END as one a renderer drew, to lay out again."
+  (put-text-property beg end 'opencode-test-table t))
+
+(defun opencode-test-reflow-tables (insert-first)
+  "Write anew each table marked by `opencode-test-mark-table', its cells in capitals.
+As a renderer laying tables out again for another width does: deleted
+then written where it began, or, with INSERT-FIRST, written there then
+its former text deleted."
+  (let ((regions nil)
+        (position (point-min)))
+    (while (setq position (text-property-any position (point-max) 'opencode-test-table t))
+      (let ((end (next-single-property-change position 'opencode-test-table nil (point-max))))
+        (push (cons (copy-marker position) (copy-marker end)) regions)
+        (setq position end)))
+    (pcase-dolist (`(,beg . ,end) regions)
+      (let ((text (upcase (buffer-substring beg end)))
+            (start (marker-position beg)))
+        (save-excursion
+          (goto-char start)
+          (if insert-first
+              (progn (insert text)
+                     (delete-region (point) (marker-position end)))
+            (delete-region start (marker-position end))
+            (insert text))))
+      (set-marker beg nil)
+      (set-marker end nil))))
+
+(defun opencode-test-expansion (overlay)
+  "Return the text block OVERLAY holds as its expansion, or nil without one."
+  (when-let* ((content (overlay-get overlay 'opencode-content-overlay))
+              ((overlay-buffer content)))
+    (buffer-substring-no-properties (overlay-start content) (overlay-end content))))
+
+(ert-deftest opencode-test-result-tables-laid-out-again ()
+  "A table of a result laid out again stays its call's expansion: it goes whole as the call closes."
+  (dolist (insert-first '(nil t))
+    (opencode-test-with-results
+      (opencode-test-with-transcript
+          (list (opencode-test-prompt "msg_g01u" "Question 1")
+                (opencode-test-step "msg_g01a" (opencode-test-result-program "call_g01p")
+                                    (opencode-test-group-tool "call_g01l" "lists_set" "completed" '((review . t)))
+                                    '((type . "text") (text . "Answer 1.")))
+                (opencode-test-idle "msg_g01i"))
+        (let ((opencode-render-table-function
+               (lambda (beg end)
+                 (opencode-test-rewrite-table beg end)
+                 (opencode-test-mark-table beg end)))
+              (opencode-rerender-tables-function
+               (lambda () (opencode-test-reflow-tables insert-first)))
+              (opencode-test-result-table "| # | Item |\n|---|---|\n| 1 | whole |"))
+          (with-current-buffer (opencode-test-open (opencode-test-session))
+            (let* ((program (opencode-block "call_g01p"))
+                   (call (car (overlay-get program 'opencode-children)))
+                   (direct (opencode-block "call_g01l"))
+                   (table "| # | ITEM |\n|---|---|\n| 1 | WHOLE |\n")
+                   (text (opencode-test-text (current-buffer))))
+              (should (equal (opencode-test-expansion call) table))
+              (should (equal (opencode-test-expansion direct) table))
+              (opencode--rerender-tables)
+              ;; Each call still holds its table, and its program all of its calls.
+              (should (overlay-get call 'opencode-expanded))
+              (should (equal (opencode-test-expansion call) table))
+              (should (equal (opencode-test-expansion direct) table))
+              (should (string-search "program  await" (opencode-test-expansion program)))
+              (should (equal (opencode-test-text (current-buffer)) text))
+              ;; Closed, a call shows no table; opened, one.
+              (opencode-toggle-block (overlay-start call))
+              (should-not (overlay-get call 'opencode-expanded))
+              (should (eql (opencode-test-count "WHOLE" (opencode-test-text (current-buffer))) 1))
+              (opencode-toggle-block (overlay-start call))
+              (should (equal (opencode-test-text (current-buffer)) text))
+              (opencode-collapse-block direct)
+              (opencode-collapse-block program)
+              (should-not (string-search "WHOLE" (opencode-test-text (current-buffer))))
+              (opencode-expand-block program)
+              (opencode-expand-block direct)
+              (should (equal (opencode-test-text (current-buffer)) text)))))))))
 
 (ert-deftest opencode-test-structured-argument-described ()
   "A call whose only argument is a list or an object is described by its JSON, not as Lisp."
