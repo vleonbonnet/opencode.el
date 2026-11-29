@@ -319,6 +319,11 @@ Each is (CALLBACK . ELSE); a key is present exactly while its fetch runs.")
 (opencode-defvar-service opencode--catalog-queue nil
   "Keys of the catalogs displays asked for that wait to be fetched, oldest first.")
 
+(opencode-defvar-service opencode--catalog-followers (make-hash-table :test #'equal)
+  "Functions to call once a catalog's fetch settles, keyed like `opencode--catalogs'.
+`opencode-catalog-ensure' adds them while the fetch runs or is queued,
+newest first.")
+
 (opencode-defvar-service opencode--catalog-timer nil
   "Timer starting the queued catalog fetches.")
 
@@ -425,6 +430,28 @@ failed on this stream, and its location exists."
        (not (gethash key (opencode-sv opencode--catalog-scheduled)))
        (not (eq (gethash (car key) (opencode-sv opencode--missing-locations)) t))))
 
+(defun opencode--catalog-pending-key-p (key)
+  "Return non-nil while catalog KEY is fetched, or queued to be."
+  (and (or (gethash key (opencode-sv opencode--catalog-waiters))
+           (gethash key (opencode-sv opencode--catalog-scheduled)))
+       t))
+
+(defun opencode-catalog-pending-p (kind &optional directory)
+  "Return non-nil while the KIND catalog of DIRECTORY is fetched, or queued to be.
+A display asking for it (see `opencode-catalog-ensure') may queue it.
+It no longer is once the fetch settles, whether the catalog arrived or
+not."
+  (opencode--catalog-pending-key-p (opencode--catalog-key kind directory)))
+
+(defun opencode--catalog-settled (key)
+  "Call the functions following the fetch of catalog KEY, which settled.
+An error of one does not stop the others."
+  (when-let* ((followers (gethash key (opencode-sv opencode--catalog-followers))))
+    (remhash key (opencode-sv opencode--catalog-followers))
+    (dolist (function (nreverse followers))
+      (with-demoted-errors "OpenCode catalog follower: %S"
+        (funcall function)))))
+
 (opencode-defvar-service opencode--mode-line-directories nil
   "Directories of the session buffers whose mode lines wait to be updated, or t for all.")
 
@@ -523,7 +550,8 @@ display asks for its catalogs again until the stream reopens."
                     (remhash key (opencode-sv opencode--catalog-waiters))
                     ;; Its slot is free for the fetches queued.
                     (opencode--catalog-schedule)
-                    (funcall function waiters)))
+                    (funcall function waiters)
+                    (opencode--catalog-settled key)))
                 (fetch (retries)
                   (opencode-request
                    'get (alist-get kind opencode--catalog-paths)
@@ -623,12 +651,15 @@ for the local one."
     (let* ((key (pop (opencode-sv opencode--catalog-queue)))
            (missing (opencode--catalog-missing-p key)))
       (remhash key (opencode-sv opencode--catalog-scheduled))
-      (when (opencode--catalog-wanted-p key)
-        ;; Displays have the stale catalog meanwhile, so failing to
-        ;; renew it is not worth a report.
-        (opencode--catalog-join key #'ignore (unless missing #'ignore))))))
+      (cond ((opencode--catalog-wanted-p key)
+             ;; Displays have the stale catalog meanwhile, so failing to
+             ;; renew it is not worth a report.
+             (opencode--catalog-join key #'ignore (unless missing #'ignore)))
+            ;; Fetched, failed or gone meanwhile: no fetch of it follows.
+            ((not (opencode--catalog-pending-key-p key))
+             (opencode--catalog-settled key))))))
 
-(defun opencode-catalog-ensure (kind &optional directory)
+(defun opencode-catalog-ensure (kind &optional directory then)
   "Return the cached KIND catalog of DIRECTORY, else fetch it in the background.
 Return nil while it is not cached.  A stale catalog is returned, and
 fetched again in the background.  Callers run at redisplay, so fetches
@@ -636,11 +667,19 @@ start from a timer, at most `opencode-catalog-requests' at a time;
 once a catalog arrives changed, the mode lines of its location's
 session buffers are updated and `opencode-catalog-changed-functions'
 run.  A failed fetch is not tried again before the stream reopens or
-an event says the catalog changed."
+an event says the catalog changed.
+
+THEN, a function of no argument, is called once the fetch running or
+queued settles, whether the catalog arrived, arrived unchanged or
+failed, so that what waited for it knows it need wait no longer.
+Without such a fetch, the catalog current or its fetch failed on this
+stream, THEN is not called: see `opencode-catalog-pending-p'."
   (let* ((key (opencode--catalog-key kind directory))
          (cached (gethash key (opencode-sv opencode--catalogs) 'missing)))
     (when (opencode--catalog-wanted-p key)
       (opencode--catalog-enqueue key))
+    (when (and then (opencode--catalog-pending-key-p key))
+      (push then (gethash key (opencode-sv opencode--catalog-followers))))
     (unless (eq cached 'missing) cached)))
 
 (defun opencode--invalidate-catalog (event)
@@ -2885,12 +2924,17 @@ longer follows its session, until the service is registered again and
 its stream reopens."
   (dolist (timer (list (opencode-sv opencode--catalog-timer) (opencode-sv opencode--mode-line-timer)))
     (when (timerp timer) (cancel-timer timer)))
-  (setf (opencode-sv opencode--catalog-timer) nil
-        (opencode-sv opencode--mode-line-timer) nil
-        (opencode-sv opencode--catalog-queue) nil
-        (opencode-sv opencode--resync-queue) nil
-        (opencode-sv opencode--resync-running) nil)
-  (clrhash (opencode-sv opencode--catalog-scheduled))
+  (let ((queued (opencode-sv opencode--catalog-queue)))
+    (setf (opencode-sv opencode--catalog-timer) nil
+          (opencode-sv opencode--mode-line-timer) nil
+          (opencode-sv opencode--catalog-queue) nil
+          (opencode-sv opencode--resync-queue) nil
+          (opencode-sv opencode--resync-running) nil)
+    (clrhash (opencode-sv opencode--catalog-scheduled))
+    ;; The fetches queued never start; those running settle as they fail.
+    (dolist (key queued)
+      (unless (opencode--catalog-pending-key-p key)
+        (opencode--catalog-settled key))))
   (cl-incf (opencode-sv opencode--resync-epoch))
   (let ((text (format "%s's OpenCode service is closed: this buffer no longer follows its session"
                       (opencode-service-label service))))

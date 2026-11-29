@@ -353,6 +353,7 @@ They are real timer objects, which `timerp' recognizes, never scheduled."
          (opencode--catalog-waiters (make-hash-table :test #'equal))
          (opencode--catalog-scheduled (make-hash-table :test #'equal))
          (opencode--catalog-queue nil)
+         (opencode--catalog-followers (make-hash-table :test #'equal))
          (opencode--catalog-timer nil)
          (opencode--catalog-failed (make-hash-table :test #'equal))
          (opencode--catalog-refetch (make-hash-table :test #'equal))

@@ -569,6 +569,58 @@ The next stream asks again, and so does an event saying it changed."
           (opencode-test-run-timers)
           (should (= (length (opencode-test-catalog-paths)) 3)))))))
 
+(ert-deftest opencode-test-catalog-ensure-then ()
+  "A caller of `opencode-catalog-ensure' learns when the fetch it awaits settles.
+Each function given while the fetch is queued or runs is called once
+when it settles; none is kept when no fetch is under way."
+  (opencode-test-with-server
+    (let ((opencode-test-routes
+           (cons (list 'get "\\`/api/model\\'" (lambda (_) (cons :defer (lambda () (opencode-test-fixture "model.json")))))
+                 (opencode-test-display-routes)))
+          (called nil))
+      (opencode-test-with-held-timers
+        (should-not (opencode-catalog-pending-p 'model opencode-test-workspace))
+        (should-not (opencode-catalog-ensure 'model opencode-test-workspace (lambda () (push 'queued called))))
+        (should (opencode-catalog-pending-p 'model opencode-test-workspace))
+        (opencode-test-run-timers)
+        (should (opencode-catalog-pending-p 'model opencode-test-workspace))
+        (should-not (opencode-catalog-ensure 'model opencode-test-workspace (lambda () (push 'running called))))
+        (should-not called)
+        (opencode-test-release)
+        (should (equal called '(running queued)))
+        (should-not (opencode-catalog-pending-p 'model opencode-test-workspace))
+        (opencode-test-run-timers)
+        ;; Current: nothing to await.
+        (should (opencode-catalog-ensure 'model opencode-test-workspace (lambda () (push 'current called))))
+        (should-not (opencode-catalog-pending-p 'model opencode-test-workspace))
+        (opencode-test-run-timers)
+        (should (length= (opencode-test-catalog-paths) 1))
+        (should (equal called '(running queued)))))))
+
+(ert-deftest opencode-test-catalog-ensure-then-failed ()
+  "A fetch failing settles what awaited it, and a failed one is awaited no more.
+So is a queued one whose service closed before it started."
+  (opencode-test-with-server
+    (let ((opencode-test-routes
+           (cons (list 'get "\\`/api/model\\'" (lambda (_) '(:error 500 "Broken")))
+                 (opencode-test-display-routes)))
+          (called 0))
+      (let ((inhibit-message t))
+        (opencode-test-with-held-timers
+          (opencode-catalog-ensure 'model opencode-test-workspace (lambda () (cl-incf called)))
+          (opencode-test-run-timers)
+          (should (= called 1))
+          (should-not (opencode-catalog-pending-p 'model opencode-test-workspace))
+          (opencode-catalog-ensure 'model opencode-test-workspace (lambda () (cl-incf called)))
+          (should (zerop (opencode-test-run-timers)))
+          (should (= called 1))
+          (let ((other (opencode-test-other-location)))
+            (opencode-catalog-ensure 'model other (lambda () (cl-incf called)))
+            (should (opencode-catalog-pending-p 'model other))
+            (opencode--service-closed nil)
+            (should (= called 2))
+            (should-not (opencode-catalog-pending-p 'model other))))))))
+
 (defun opencode-test-gone-routes (gone)
   "Return the display routes, answering for location GONE that it does not exist."
   (cons (list 'get "\\`/api/\\(?:agent\\|model\\|provider\\)\\'"
