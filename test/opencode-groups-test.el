@@ -1064,6 +1064,43 @@ the service or as it streams.  A later prompt closes it with its turn."
             (should (eql (opencode-test-count "First of the list" (opencode-test-visible-text)) 1))
             (should (= (opencode-test-expansion-width shown) (window-body-width)))))))))
 
+(ert-deftest opencode-test-result-keeps-the-faces-of-its-cells ()
+  "A face a package keeps on text of a cell of its result shows in the table, over Markdown's."
+  (opencode-test-with-results
+    (opencode-test-with-transcript
+        (list (opencode-test-prompt "msg_g01u" "Question 1")
+              (opencode-test-step "msg_g01a" (opencode-test-result-program "call_g01p")
+                                  (opencode-test-group-tool "call_g01l" "lists_set" "completed" '((review . t)))
+                                  '((type . "text") (text . "Answer 1.")))
+              (opencode-test-idle "msg_g01i"))
+      (let ((opencode-test-result-table
+             (concat "| # | Status |\n|---|---|\n| 1 | " (opencode-keep-face "V" 'success) " done |\n| 22 | "
+                     (opencode-keep-face "W" 'warning) " open |")))
+        (with-current-buffer (opencode-test-open (opencode-test-session))
+          (font-lock-ensure)
+          (cl-flet ((faces (text nth)
+                      (save-excursion
+                        (let ((case-fold-search nil))
+                          (goto-char (point-min))
+                          (search-forward text nil nil nth)
+                          (ensure-list (get-text-property (match-beginning 0) 'face))))))
+            ;; Under a program's call and under a direct one, the table aligned in place.
+            (dolist (nth '(1 2))
+              (should (eq (car (faces "V" nth)) 'success))
+              (should (eq (car (faces "W" nth)) 'warning))
+              ;; The words after them are the cell's, as Markdown shows them.
+              (should-not (memq 'success (faces "done" nth)))
+              (should (memq 'markdown-ts-table-cell (faces "done" nth))))
+            ;; Fontified again, and the call closed and opened: still so.
+            (font-lock-flush)
+            (font-lock-ensure)
+            (should (eq (car (faces "V" 1)) 'success))
+            (opencode-collapse-block (opencode-block "call_g01l"))
+            (opencode-expand-block (opencode-block "call_g01l"))
+            (font-lock-ensure)
+            (should (eq (car (faces "V" 2)) 'success))
+            (should (eq (car (faces "W" 2)) 'warning))))))))
+
 (ert-deftest opencode-test-structured-argument-described ()
   "A call whose only argument is a list or an object is described by its JSON, not as Lisp."
   (let ((items '((items ((id . 41) (title . "Fix the cache")) ((id . 42) (title . "Ship"))))))

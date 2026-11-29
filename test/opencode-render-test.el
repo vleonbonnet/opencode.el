@@ -126,6 +126,22 @@
       (font-lock-fontify-region (point-min) (point-max))
       (should-not (text-property-not-all 1 17 'display nil)))))
 
+(ert-deftest opencode-test-kept-face-survives-fontification ()
+  "A face kept by `opencode-keep-face' shows over those fontification gives, each time."
+  (opencode-test-with-input
+    (let ((inhibit-read-only t))
+      (goto-char (point-min))
+      (insert "plain " (opencode-keep-face "kept" 'success) " and " (propertize "lost" 'face 'warning) "\n")
+      (dotimes (_ 2)
+        (font-lock-fontify-region (point-min) (point-max))
+        (should (equal (ensure-list (get-text-property 7 'face)) '(success)))
+        (should-not (memq 'warning (ensure-list (get-text-property 16 'face)))))
+      ;; In text shown verbatim too, whose own faces fontification drops.
+      (opencode-mark-fontify 1 21 'verbatim)
+      (font-lock-fontify-region (point-min) (point-max))
+      (should (equal (ensure-list (get-text-property 7 'face)) '(success)))
+      (should-not (get-text-property 1 'face)))))
+
 (ert-deftest opencode-test-kept-display-not-typed-on ()
   "Text typed right after a kept display does not take it on."
   (opencode-test-with-input

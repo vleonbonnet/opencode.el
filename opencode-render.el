@@ -39,7 +39,9 @@
 ;; keep their properties in `opencode-button', reasserted by that pass,
 ;; and a layout drawn with `display', such as a rendered table's
 ;; pixel-wide padding, is kept in `opencode-display' by
-;; `opencode-keep-display'.
+;; `opencode-keep-display'.  A face that text of its own is to keep in
+;; Markdown read as such, as an icon in a cell of a table, is kept in
+;; `opencode-face' by `opencode-keep-face'.
 
 ;;; Code:
 
@@ -663,6 +665,17 @@ the output FUNCTION writes, as Comint's points do: see
   "Return STRING marked to show as KIND whatever its Markdown reading."
   (propertize string 'opencode-fontify kind))
 
+(defun opencode-keep-face (string face)
+  "Return STRING shown in FACE, which the Markdown read around it keeps.
+Markdown's fontification gives the text of a table's cell, or of a
+heading, a face of its own, over any `font-lock-face': FACE is put over
+it again at every fontification.  For a part of text otherwise read as
+Markdown, as an icon in a cell of a table a package shows as a tool's
+result (see `opencode-tool-result-functions'); text marked whole with
+`opencode-fontify-as' needs `font-lock-face' alone, which STRING has
+too."
+  (propertize string 'face face 'font-lock-face face 'opencode-face face))
+
 (defun opencode-fontify-kinds (position)
   "Return the list of `opencode-fontify' kinds marked at POSITION."
   (ensure-list (get-text-property position 'opencode-fontify)))
@@ -671,7 +684,8 @@ the output FUNCTION writes, as Comint's points do: see
   "Reassert `opencode-fontify' effects and durable properties between START and END.
 Text may be marked with several kinds, such as a link in verbatim text:
 verbatim and hidden text first lose what Markdown gave them, then links
-get their face.  Displays kept by `opencode-keep-display' and buttons
+get their face.  Faces kept by `opencode-keep-face' go over those
+Markdown gave; displays kept by `opencode-keep-display' and buttons
 made by `opencode-make-button' are put back last."
   (with-silent-modifications
     (let ((pos start))
@@ -687,6 +701,12 @@ made by `opencode-make-button' are put back last."
             (put-text-property pos next 'display ""))
           (when (memq 'link kinds)
             (add-face-text-property pos next 'link))
+          (setq pos next))))
+    (let ((pos start))
+      (while (< pos end)
+        (let ((next (next-single-property-change pos 'opencode-face nil end)))
+          (when-let* ((face (get-text-property pos 'opencode-face)))
+            (add-face-text-property pos next face))
           (setq pos next))))
     (let ((pos start))
       (while (< pos end)
