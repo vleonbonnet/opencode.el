@@ -1223,7 +1223,10 @@ Each receives the block data and returns a string, or nil to defer.")
 (defun opencode--insert-expansion (overlay position)
   "Insert OVERLAY's expansion at POSITION and record its content overlay.
 A child's expansion is indented under it and wins over its parent's; a
-code mode program's lines become its child blocks."
+code mode program's lines become its child blocks.  What a call shows
+as its result is not indented, under a program's call either: a
+renderer lays a table out as wide as the window, and every line of one
+indented would be that much too wide, and wrap."
   (let ((content (opencode--expanded-content overlay))
         (face (opencode-block-face (opencode-block-data overlay)))
         (indent (overlay-get overlay 'opencode-indent)))
@@ -1232,9 +1235,10 @@ code mode program's lines become its child blocks."
       (let* ((end (opencode-insert-output-at position (concat content "\n")))
              ;; Exclude output later inserted at either boundary.
              (content-overlay (make-overlay position end nil t nil))
-             (margin (concat (opencode-margin face) (and indent (concat indent "  ")))))
+             (result (text-property-any 0 (length content) 'opencode-tables t content))
+             (margin (concat (opencode-margin face) (and indent (not result) (concat indent "  ")))))
         ;; A renderer may write its table anew from where it starts, the overlay's own start.
-        (when (text-property-any 0 (length content) 'opencode-tables t content)
+        (when result
           (move-overlay content-overlay position (opencode-render-tables-between position end)))
         (overlay-put content-overlay 'evaporate t)
         ;; A table of its laid out again is its text still (see `opencode-call-keeping-extents').

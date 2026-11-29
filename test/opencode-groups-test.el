@@ -877,6 +877,193 @@ its former text deleted."
               (opencode-collapse-block block)
               (should-not (string-search "WHOLE" (opencode-test-text (current-buffer)))))))))))
 
+;;;;; A turn of a command that ends on its list
+
+;; The turn of a /threads command, as the service keeps it, of the
+;; session ses_dec5d6f72ffeRo3yL2gf2oDZdj: the command's prompt, a
+;; program reading what is held, in three calls, another giving the
+;; list, in two calls, the first without input, and no reply, the last
+;; message of the turn empty.  Titles are cut short; the tools are
+;; named lists.get and lists.set for drover's.
+
+(defun opencode-test-threads-program ()
+  "Return the content of the program of the /threads turn that gives the list."
+  `((type . "tool") (id . "toolu_01RSs9RyJT5C9RbhkuabPiMN") (name . "execute") (executed . :false)
+    (state (status . "completed")
+           (input (code . "const T = tools[\"anvil-tools\"];\nconst r = await T[\"lists.get\"]({});\nawait T[\"lists.set\"]({items});"))
+           (content ((type . "text") (text . "{\"count\":47,\"show\":true}")))
+           (metadata (toolCalls ((tool . "lists.get") (status . "completed"))
+                                ((tool . "lists.set") (status . "completed")
+                                 (input (items ((id . 1) (title . "Review 30 days of sessions") (status . "done"))
+                                               ((id . 2) (title . "Check the web") (status . "done"))
+                                               ((id . 3) (title . "Hand-off commands") (status . "done"))))))
+                     (truncated . :false)))
+    (time (created . 1795973403115) (ran . 1795973410423) (completed . 1795973411373))))
+
+(defun opencode-test-threads-turn (&optional direct)
+  "Return the messages of the /threads turn, after a first turn.
+With DIRECT, its list is given by a call of the tool made directly, not
+by a program."
+  (append
+   (opencode-test-group-turn 1)
+   (list `((id . "msg_2285acba3001TNLSZM2md7NN3X") (type . "user") (time (created . 1795973368773))
+           (metadata (thinkingLoss . "ask") (emacsCommandID . "cmd_2285ac6fc001nccK6VSUhx8KEX")
+                     (emacsCommand . "/threads"))
+           (text . "List every item, thread and task this session opened.\nGive the list to the drover tool."))
+         (opencode-test-step
+          "msg_2285acbd9001duoc44aIch6H4b"
+          '((type . "reasoning") (text . "I need to send the full item list so the table displays everything."))
+          `((type . "tool") (id . "toolu_01LMmUfQAXfHXJmj4bW3zEqQ") (name . "execute") (executed . :false)
+            (state (status . "completed") (input (code . "const T = tools[\"anvil-tools\"];\nconst out = {};"))
+                   (content ((type . "text") (text . "{\"sched\":[]}")))
+                   (metadata (toolCalls ((tool . "anvil-tools.drover-scheduled") (status . "completed")
+                                         (input (key . "opencode/ses_dec5d6f72ffeRo3yL2gf2oDZdj") (limit . 5)))
+                                        ((tool . "anvil-tools.drover-session") (status . "completed")
+                                         (input (key . "opencode/ses_de79e200dffeZFBPmsaAVQgEaW") (recap . :false)))
+                                        ((tool . "lists.get") (status . "completed")))
+                             (truncated . :false)))))
+         (opencode-test-step
+          "msg_2285b2b4b001N3zm6O9ruFeEvi"
+          '((type . "reasoning") (text . "Giving every item with its id."))
+          (if direct
+              (opencode-test-group-tool "toolu_01RSs9RyJT5C9RbhkuabPiMN" "lists_set" "completed"
+                                        '((items ((id . 1) (title . "Review 30 days of sessions") (status . "done")))))
+            (opencode-test-threads-program)))
+         ;; No reply: the turn's last message holds nothing.
+         `((id . "msg_2285b727e001K3vYbtaLOn0dIm") (type . "assistant")
+           (time (created . 1795973411486) (completed . 1795973414936)) (content) (finish . "stop"))
+         (opencode-test-idle "msg_2285b802d0017PMAW0zcsDKM6e"))))
+
+(defun opencode-test-fill-table (beg end)
+  "Lay the table between BEG and END out as wide as the window, as a renderer filling it does.
+Each line is padded to the window's body width."
+  (let ((lines (split-string (string-trim-right (buffer-substring-no-properties beg end)) "\n"))
+        (width (window-body-width))
+        (properties (opencode-output-properties beg)))
+    (save-excursion
+      (goto-char beg)
+      (delete-region beg end)
+      (dolist (line lines)
+        (insert (string-pad (string-limit line (1- width)) (1- width)) "|\n"))
+      (when properties
+        (add-text-properties beg (point) properties)))))
+
+(defun opencode-test-expansion-width (overlay)
+  "Return the columns the widest line of block OVERLAY's expansion takes, its indentation included.
+The bar of its margin shows in the window's margin, and takes none."
+  (let* ((content (overlay-get overlay 'opencode-content-overlay))
+         (prefix (overlay-get content 'line-prefix))
+         (indentation (string-width (substring-no-properties prefix 1))))
+    (should (equal (overlay-get content 'wrap-prefix) prefix))
+    (+ indentation
+       (apply #'max (mapcar #'string-width
+                            (split-string (buffer-substring-no-properties (overlay-start content) (overlay-end content))
+                                          "\n"))))))
+
+(ert-deftest opencode-test-result-in-a-turn-without-reply ()
+  "A turn that ends on a call showing its result, with no reply, shows the result open, as wide as the window.
+The call one of several of a program, or made directly; written from
+the service or as it streams.  A later prompt closes it with its turn."
+  (dolist (direct '(nil t))
+    (opencode-test-with-results
+      (opencode-test-with-transcript (opencode-test-threads-turn direct)
+        (let ((id (opencode-test-session))
+              (opencode-render-table-function #'opencode-test-fill-table))
+          (with-current-buffer (opencode-test-open id)
+            (let* ((block (opencode-block "toolu_01RSs9RyJT5C9RbhkuabPiMN"))
+                   (call (if direct block (nth 1 (overlay-get block 'opencode-children)))))
+              ;; The turn is the latest: none of its blocks is in a group, and the call is open.
+              (should-not (opencode--earlier-turn (overlay-start block)))
+              (should-not (overlay-get block 'opencode-group))
+              (should (overlay-get block 'opencode-expanded))
+              (should (equal (opencode-block-shows-result-p block) (if direct t '(1))))
+              (should (overlay-get call 'opencode-expanded))
+              (should (eql (opencode-test-count "First of the list" (opencode-test-visible-text)) 1))
+              (unless direct
+                (should (equal (opencode-test-children block) '(0 1 program)))
+                (should (equal (mapcar (lambda (child) (and (overlay-get child 'opencode-expanded) t))
+                                       (overlay-get block 'opencode-children))
+                               '(nil t nil))))
+              ;; A table laid out as wide as the window fits it: what a call shows as its
+              ;; result is not indented, under a program's call either, where every line wrapped.
+              (should (= (opencode-test-expansion-width call) (window-body-width)))
+              ;; So after a reflow.
+              (let ((opencode-rerender-tables-function
+                     (lambda ()
+                       (let ((content (overlay-get call 'opencode-content-overlay)))
+                         (opencode-test-fill-table (overlay-start content) (overlay-end content))))))
+                (opencode--rerender-tables)
+                (should (= (opencode-test-expansion-width call) (window-body-width))))
+              ;; Any other expansion of a program's call stays indented under it.
+              (unless direct
+                (let ((other (car (overlay-get block 'opencode-children))))
+                  (opencode-expand-block (car (overlay-get (opencode-block "toolu_01LMmUfQAXfHXJmj4bW3zEqQ")
+                                                           'opencode-children)))
+                  (should (equal (substring-no-properties
+                                  (overlay-get (overlay-get (car (overlay-get (opencode-block
+                                                                               "toolu_01LMmUfQAXfHXJmj4bW3zEqQ")
+                                                                              'opencode-children))
+                                                            'opencode-content-overlay)
+                                               'line-prefix)
+                                  1)
+                                 "    "))
+                  (should-not (overlay-get other 'opencode-expanded)))))
+            ;; A later prompt: the turn folds into one line, the call closed in it.
+            (opencode-test-dispatch (opencode-test-inbox-events id "msg_2285d5e7d001c8g6rmoEGaPvAh"
+                                                                "looks all borked"))
+            (let* ((block (opencode-block "toolu_01RSs9RyJT5C9RbhkuabPiMN"))
+                   (group (overlay-get block 'opencode-group)))
+              (should group)
+              (should-not (overlay-get group 'opencode-expanded))
+              (should-not (overlay-get block 'opencode-expanded))
+              (should-not (string-search "First of the list" (opencode-test-visible-text)))
+              ;; The group opened, then the call: the one table, as wide as the window.
+              (opencode-toggle-block (overlay-start group))
+              (should-not (string-search "First of the list" (opencode-test-visible-text)))
+              (opencode-toggle-block (overlay-start block))
+              (let ((call (if direct block (nth 1 (overlay-get (opencode-block "toolu_01RSs9RyJT5C9RbhkuabPiMN")
+                                                              'opencode-children)))))
+                (should (overlay-get call 'opencode-expanded))
+                (should (eql (opencode-test-count "First of the list" (opencode-test-visible-text)) 1))
+                (should (= (opencode-test-expansion-width call) (window-body-width)))))))))))
+
+(ert-deftest opencode-test-result-in-a-turn-without-reply-live ()
+  "A turn streamed that ends on a program's call showing its result, with no reply, shows it open."
+  (opencode-test-with-results
+    (opencode-test-with-transcript (opencode-test-group-turn 1)
+      (let* ((id (opencode-test-session))
+             (step '((assistantMessageID . "msg_2285b2b4b001N3zm6O9ruFeEvi")))
+             (call '((id . "toolu_01RSs9RyJT5C9RbhkuabPiMN")))
+             (state (alist-get 'state (opencode-test-threads-program)))
+             (opencode-render-table-function #'opencode-test-fill-table))
+        (with-current-buffer (opencode-test-open id)
+          (opencode-test-dispatch
+           (append
+            (opencode-test-inbox-events id "msg_2285acba3001TNLSZM2md7NN3X" "/threads")
+            (list (opencode-test-event id "session.execution.started" "evt_t01")
+                  (apply #'opencode-test-event id "session.step.started" "evt_t02" step)
+                  (apply #'opencode-test-event id "session.tool.input.started" "evt_t03"
+                         '(name . "execute") (append call step))
+                  (apply #'opencode-test-event id "session.tool.called" "evt_t04"
+                         `(input . ,(alist-get 'input state)) (append call step))
+                  (apply #'opencode-test-event id "session.tool.progress" "evt_t05"
+                         '(metadata (toolCalls ((tool . "lists.get") (status . "completed"))
+                                               ((tool . "lists.set") (status . "running"))))
+                         (append call step))
+                  (apply #'opencode-test-event id "session.tool.success" "evt_t06"
+                         `(content . ,(alist-get 'content state))
+                         `(metadata . ,(alist-get 'metadata state)) (append call step)))))
+          ;; The turn ends with no reply.
+          (opencode-test-turn id "succeeded")
+          (let* ((block (opencode-block "toolu_01RSs9RyJT5C9RbhkuabPiMN"))
+                 (shown (nth 1 (overlay-get block 'opencode-children))))
+            (should (equal (opencode-block-shows-result-p block) '(1)))
+            (should (overlay-get block 'opencode-expanded))
+            (should (overlay-get shown 'opencode-expanded))
+            (should-not (overlay-get block 'opencode-group))
+            (should (eql (opencode-test-count "First of the list" (opencode-test-visible-text)) 1))
+            (should (= (opencode-test-expansion-width shown) (window-body-width)))))))))
+
 (ert-deftest opencode-test-structured-argument-described ()
   "A call whose only argument is a list or an object is described by its JSON, not as Lisp."
   (let ((items '((items ((id . 41) (title . "Fix the cache")) ((id . 42) (title . "Ship"))))))
