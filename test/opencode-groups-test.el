@@ -428,9 +428,10 @@ Run in a graphical Emacs, with the user's font and theme when given."
            (metadata (toolCalls ((tool . "lists.set") (status . "completed") (input (review . t)))
                                 ((tool . "slack.get_user") (status . "completed") (input (name_or_id . "U1"))))))))
 
-(defun opencode-test-result-transcript ()
+(defun opencode-test-result-transcript (&optional latest)
   "Return a transcript of three turns, the second calling lists.set from a program.
-The second turn has a file read and a shell command after its program."
+The second turn has a file read and a shell command after its program.
+With LATEST, it has no third turn: the second is the latest."
   (append (opencode-test-group-turn 1)
           (list (opencode-test-prompt "msg_g02u" "Question 2")
                 (opencode-test-step "msg_g02a" (opencode-test-result-program "call_g02p")
@@ -438,7 +439,8 @@ The second turn has a file read and a shell command after its program."
                                     (opencode-test-group-tool "call_g02s" "shell" "completed")
                                     '((type . "text") (text . "Answer 2.")))
                 (opencode-test-idle "msg_g02i"))
-          (opencode-test-group-turn 3)))
+          (unless latest
+            (opencode-test-group-turn 3))))
 
 (defmacro opencode-test-with-results (&rest body)
   "Run BODY with the tool lists.set showing what it returned, a table."
@@ -449,28 +451,31 @@ The second turn has a file read and a shell command after its program."
      ,@body))
 
 (ert-deftest opencode-test-result-of-a-program-call-shown-open ()
-  "A call whose package shows what it returned shows it open under its program, in an earlier turn too."
+  "A call whose package shows what it returned shows it open under its program, in the latest turn."
   (opencode-test-with-results
-    (opencode-test-with-transcript (opencode-test-result-transcript)
+    (opencode-test-with-transcript (opencode-test-result-transcript t)
       (let ((id (opencode-test-session)))
         (with-current-buffer (opencode-test-open id)
           (let ((block (opencode-block "call_g02p")))
-            ;; Open, though its turn is an earlier one, its call open under it, the others not.
+            ;; Open, its call open under it, the others not.
             (should (overlay-get block 'opencode-expanded))
-            (should (opencode-block-shows-result-p block))
+            (should (equal (opencode-block-shows-result-p block) '(0)))
             (should (equal (opencode-test-children block) '(0 1 program)))
             (should (equal (mapcar (lambda (child) (and (overlay-get child 'opencode-expanded) t))
                                    (overlay-get block 'opencode-children))
                            '(t nil nil)))
+            ;; The arrow of the call tells it open, as the others tell them closed.
+            (should (equal (mapcar (lambda (child) (string-trim (substring-no-properties (overlay-get child 'before-string))))
+                                   (overlay-get block 'opencode-children))
+                           (list (string-trim (substring-no-properties (opencode-disclosure-string t 'default)))
+                                 (string-trim (substring-no-properties (opencode-disclosure-string nil 'default)))
+                                 (string-trim (substring-no-properties (opencode-disclosure-string nil 'default))))))
             ;; The text of the conversation: what shows holds the table's cells.
             (let ((shown (opencode-test-visible-text)))
               (should (string-search "First of the list" shown))
               (should (string-search "lists.set" shown))
               ;; In place of the call's usual expansion, its arguments.
               (should-not (string-search "review: t" shown)))
-            ;; In no group; the two calls after it group as they would.
-            (should-not (overlay-get block 'opencode-group))
-            (should (equal (mapcar #'cadr (opencode-test-groups)) '(3 2)))
             ;; The function was given the call: its tool, input, status, the program's ID and its place.
             (let ((data (car opencode-test-result-calls)))
               (should (equal (plist-get data :tool) "lists_set"))
@@ -482,7 +487,6 @@ The second turn has a file read and a shell command after its program."
             (opencode-collapse-block block)
             (opencode-refresh-tool-blocks "lists_set")
             (should-not (overlay-get block 'opencode-expanded))
-            (should-not (overlay-get block 'opencode-group))
             (opencode-expand-block block)
             (should (string-search "First of the list" (opencode-test-visible-text)))
             ;; What it returns changing shows, drawn again.
@@ -490,27 +494,58 @@ The second turn has a file read and a shell command after its program."
             (opencode-refresh-tool-blocks "lists_set")
             (should (string-search "Second thoughts" (opencode-test-visible-text)))
             (should-not (string-search "First of the list" (opencode-test-visible-text)))
-            ;; Returning nothing more, it is a call as any other: closed with its turn, in its group.
+            ;; Returning nothing more, its call is one as any other, closed under its program.
             (setq opencode-test-result-table nil)
             (opencode-refresh-tool-blocks "lists_set")
             (let ((block (opencode-block "call_g02p")))
               (should-not (opencode-block-shows-result-p block))
-              (should-not (overlay-get block 'opencode-expanded))
-              (should (overlay-get block 'opencode-group)))
-            (should (equal (mapcar #'cadr (opencode-test-groups)) '(3 3)))
+              (should (overlay-get block 'opencode-expanded))
+              (should-not (seq-some (lambda (child) (overlay-get child 'opencode-expanded))
+                                    (overlay-get block 'opencode-children))))
             (should-not (string-search "Second thoughts" (opencode-test-visible-text)))
-            ;; And again once it returns something.
+            ;; And open again once it returns something.
             (setq opencode-test-result-table "| # | Item |\n|---|---|\n| 1 | Third time |")
             (opencode-refresh-tool-blocks "lists_set")
-            (let ((block (opencode-block "call_g02p")))
-              (should (overlay-get block 'opencode-expanded))
-              (should-not (overlay-get block 'opencode-group)))
             (should (string-search "Third time" (opencode-test-visible-text)))
             ;; As a buffer opened afresh draws it.
             (should (equal (opencode-test-look) (opencode-test-fresh-look id)))))))))
 
+(ert-deftest opencode-test-result-closed-with-its-turn ()
+  "In an earlier turn, a call showing what it returned is closed and grouped as any other, and opens on its result."
+  (opencode-test-with-results
+    (opencode-test-with-transcript (opencode-test-result-transcript)
+      (let ((id (opencode-test-session)))
+        (with-current-buffer (opencode-test-open id)
+          (let ((block (opencode-block "call_g02p")))
+            ;; Closed with its turn, in the group of its turn's calls.
+            (should-not (overlay-get block 'opencode-expanded))
+            (should (equal (opencode-block-shows-result-p block) '(0)))
+            (should (overlay-get block 'opencode-group))
+            (should (equal (mapcar #'cadr (opencode-test-groups)) '(3 3)))
+            (should-not (string-search "First of the list" (opencode-test-visible-text)))
+            ;; What it returns changing leaves it closed.
+            (setq opencode-test-result-table "| # | Item |\n|---|---|\n| 1 | Second thoughts |")
+            (opencode-refresh-tool-blocks "lists_set")
+            (let ((block (opencode-block "call_g02p")))
+              (should-not (overlay-get block 'opencode-expanded))
+              (should (overlay-get block 'opencode-group))
+              ;; Opened, it shows what its call returned, once, under the call, open.
+              (opencode-expand-block (overlay-get block 'opencode-group))
+              (opencode-expand-block block)
+              (should (equal (mapcar (lambda (child) (and (overlay-get child 'opencode-expanded) t))
+                                     (overlay-get block 'opencode-children))
+                             '(t nil nil)))
+              (let ((shown (opencode-test-visible-text)))
+                (should (eql (opencode-test-count "Second thoughts" shown) 1))
+                (should-not (string-search "review: t" shown)))
+              ;; Returning nothing more, it stays as the user left it, its call as any other.
+              (setq opencode-test-result-table nil)
+              (opencode-refresh-tool-blocks "lists_set")
+              (should (overlay-get (opencode-block "call_g02p") 'opencode-expanded))
+              (should-not (string-search "Second thoughts" (opencode-test-visible-text))))))))))
+
 (ert-deftest opencode-test-result-shown-open-live ()
-  "A call's result shows as its call completes, and stays once a later prompt is sent."
+  "A call's result shows as its call completes, and closes with its turn once a later prompt is sent."
   (opencode-test-with-results
     (opencode-test-with-transcript (opencode-test-group-turn 1)
       (let* ((id (opencode-test-session))
@@ -545,12 +580,16 @@ The second turn has a file read and a shell command after its program."
           (let ((block (opencode-block "call_g02p")))
             (should (equal (opencode-block-shows-result-p block) '(0)))
             (should (string-search "First of the list" (opencode-test-visible-text))))
-          ;; A later prompt leaves it open.
+          ;; A later prompt closes it with its turn, as any program.
           (opencode-test-dispatch (opencode-test-inbox-events id "msg_g03u" "Question 3"))
           (let ((block (opencode-block "call_g02p")))
-            (should (overlay-get block 'opencode-expanded))
-            (should-not (overlay-get block 'opencode-group))
-            (should (string-search "First of the list" (opencode-test-visible-text))))
+            (should-not (overlay-get block 'opencode-expanded))
+            (should (opencode-block-shows-result-p block))
+            (should-not (string-search "First of the list" (opencode-test-visible-text)))
+            ;; Opened again, it shows the table once.
+            (opencode-expand-block block)
+            (should (eql (opencode-test-count "First of the list" (opencode-test-visible-text)) 1))
+            (opencode-collapse-block block))
           (setq opencode-test-transcript
                 (append (opencode-test-group-turn 1)
                         (list (opencode-test-prompt "msg_g02u" "Question 2")
@@ -571,47 +610,88 @@ The second turn has a file read and a shell command after its program."
                              (opencode-test-before "Question 3" (nth index fresh)))))))))))
 
 (ert-deftest opencode-test-result-of-a-direct-call-shown-open ()
-  "A tool called directly shows what it returned open, in place of its call and output."
+  "A tool called directly shows what it returned open, in place of its call and output, in the latest turn."
   (opencode-test-with-results
     (opencode-test-with-transcript
-        (append (list (opencode-test-prompt "msg_g01u" "Question 1")
-                      (opencode-test-step "msg_g01a"
-                                          (opencode-test-group-tool "call_g01l" "lists_set" "completed"
-                                                                    '((review . t)))
-                                          (opencode-test-group-tool "call_g01r" "read" "completed"
-                                                                    '((path . "README.md")))
-                                          (opencode-test-group-tool "call_g01e" "lists_set" "error")
-                                          '((type . "text") (text . "Answer 1.")))
-                      (opencode-test-idle "msg_g01i"))
-                (opencode-test-group-turn 2))
-      (with-current-buffer (opencode-test-open (opencode-test-session))
-        (let ((block (opencode-block "call_g01l")))
-          (should (overlay-get block 'opencode-expanded))
-          (should (eq (opencode-block-shows-result-p block) t))
-          (should-not (overlay-get block 'opencode-group))
-          (let ((shown (opencode-test-visible-text)))
-            (should (string-search "First of the list" shown))
-            ;; Neither its arguments nor its raw output.
-            (should-not (string-search "review=t" shown))
-            (should-not (string-search "\nok\n" shown)))
-          ;; Its data tells the output and the call's own ID.
-          (let ((data (seq-find (lambda (data) (equal (plist-get data :key) "call_g01l"))
-                                opencode-test-result-calls)))
-            (should (equal (plist-get data :output) "ok"))
-            (should-not (plist-get data :child))))
-        ;; One that failed returned nothing: it shows as any other, with the call beside it.
-        (should-not (opencode-block-shows-result-p (opencode-block "call_g01e")))
-        (should-not (seq-find (lambda (data) (equal (plist-get data :key) "call_g01e"))
-                              opencode-test-result-calls))
-        (should (overlay-get (opencode-block "call_g01e") 'opencode-group))
-        ;; A function that fails shows the call as any other.
-        (let ((opencode-tool-result-functions '(("lists_set" . (lambda (_data) (error "No list")))))
-              (inhibit-message t))
-          (opencode-refresh-tool-blocks "lists_set")
+        (list (opencode-test-prompt "msg_g01u" "Question 1")
+              (opencode-test-step "msg_g01a"
+                                  (opencode-test-group-tool "call_g01l" "lists_set" "completed"
+                                                            '((review . t)))
+                                  (opencode-test-group-tool "call_g01r" "read" "completed"
+                                                            '((path . "README.md")))
+                                  (opencode-test-group-tool "call_g01e" "lists_set" "error")
+                                  '((type . "text") (text . "Answer 1.")))
+              (opencode-test-idle "msg_g01i"))
+      (let ((id (opencode-test-session)))
+        (with-current-buffer (opencode-test-open id)
           (let ((block (opencode-block "call_g01l")))
-            (should-not (opencode-block-shows-result-p block))
+            (should (overlay-get block 'opencode-expanded))
+            (should (eq (opencode-block-shows-result-p block) t))
+            (let ((shown (opencode-test-visible-text)))
+              (should (string-search "First of the list" shown))
+              ;; Neither its arguments nor its raw output.
+              (should-not (string-search "lists_set true\n" shown))
+              (should-not (string-search "\nok\n" shown)))
+            ;; Its data tells the output and the call's own ID.
+            (let ((data (seq-find (lambda (data) (equal (plist-get data :key) "call_g01l"))
+                                  opencode-test-result-calls)))
+              (should (equal (plist-get data :output) "ok"))
+              (should-not (plist-get data :child))))
+          ;; One that failed returned nothing: it shows as any other, closed.
+          (should-not (opencode-block-shows-result-p (opencode-block "call_g01e")))
+          (should-not (seq-find (lambda (data) (equal (plist-get data :key) "call_g01e"))
+                                opencode-test-result-calls))
+          (should-not (overlay-get (opencode-block "call_g01e") 'opencode-expanded))
+          ;; A later prompt closes it with its turn, in the group of its turn's calls.
+          (opencode-test-dispatch (opencode-test-inbox-events id "msg_g02u" "Question 2"))
+          (let ((block (opencode-block "call_g01l")))
             (should-not (overlay-get block 'opencode-expanded))
-            (should (overlay-get block 'opencode-group))))))))
+            (should (eq (opencode-block-shows-result-p block) t))
+            (should (overlay-get block 'opencode-group))
+            (should (equal (mapcar #'cadr (opencode-test-groups)) '(3)))
+            (should-not (string-search "First of the list" (opencode-test-visible-text)))
+            ;; As a buffer opened afresh draws it.
+            (setq opencode-test-transcript
+                  (append opencode-test-transcript (list (opencode-test-prompt "msg_g02u" "Question 2"))))
+            (let ((live (opencode-test-look))
+                  (fresh (opencode-test-fresh-look id)))
+              (should (equal (nth 2 live) (nth 2 fresh)))
+              (dotimes (index 2)
+                (should (equal (opencode-test-before "Question 2" (nth index live))
+                               (opencode-test-before "Question 2" (nth index fresh))))))
+            ;; Opened again, it shows what it returned, once.
+            (opencode-expand-block (overlay-get block 'opencode-group))
+            (opencode-expand-block block)
+            (let ((shown (opencode-test-visible-text)))
+              (should (eql (opencode-test-count "First of the list" shown) 1))
+              (should-not (string-search "lists_set true\n" shown))))
+          ;; A function that fails shows the call as any other.
+          (let ((opencode-tool-result-functions '(("lists_set" . (lambda (_data) (error "No list")))))
+                (inhibit-message t))
+            (opencode-refresh-tool-blocks "lists_set")
+            (let ((block (opencode-block "call_g01l")))
+              (should-not (opencode-block-shows-result-p block))
+              (should (string-search "lists_set true\n" (opencode-test-visible-text)))
+              (should-not (string-search "First of the list" (opencode-test-visible-text))))))))))
+
+(ert-deftest opencode-test-result-lost-in-the-latest-turn ()
+  "A direct call of the latest turn that shows a result no more closes: it was open for it."
+  (opencode-test-with-results
+    (opencode-test-with-transcript
+        (list (opencode-test-prompt "msg_g01u" "Question 1")
+              (opencode-test-step "msg_g01a"
+                                  (opencode-test-group-tool "call_g01l" "lists_set" "completed" '((review . t)))
+                                  '((type . "text") (text . "Answer 1.")))
+              (opencode-test-idle "msg_g01i"))
+      (with-current-buffer (opencode-test-open (opencode-test-session))
+        (should (overlay-get (opencode-block "call_g01l") 'opencode-expanded))
+        (setq opencode-test-result-table nil)
+        (opencode-refresh-tool-blocks "lists_set")
+        (should-not (overlay-get (opencode-block "call_g01l") 'opencode-expanded))
+        (setq opencode-test-result-table "| # | Item |\n|---|---|\n| 1 | Back |")
+        (opencode-refresh-tool-blocks "lists_set")
+        (should (overlay-get (opencode-block "call_g01l") 'opencode-expanded))
+        (should (string-search "Back" (opencode-test-visible-text)))))))
 
 (defun opencode-test-count (needle text)
   "Return how many times NEEDLE occurs in TEXT."
@@ -670,8 +750,10 @@ As a renderer replacing a table by its rendering does."
               (should-not (string-search "| # |" (upcase (opencode-test-text (current-buffer)))))
               (opencode-expand-block block)
               (should (equal (opencode-test-text (current-buffer)) text))
-              ;; What follows it is written after it.
+              ;; What follows it is written after it, and it closes with its turn, whole.
               (opencode-test-dispatch (opencode-test-inbox-events id "msg_g02u" "Question 2"))
+              (should-not (string-search "WHOLE" (opencode-test-text (current-buffer))))
+              (opencode-expand-block (opencode-block "call_g01p"))
               (should (< (opencode-test-find "WHOLE") (opencode-test-find "Question 2"))))))))))
 
 (defun opencode-test-mark-table (beg end)
@@ -752,6 +834,48 @@ its former text deleted."
               (opencode-expand-block program)
               (opencode-expand-block direct)
               (should (equal (opencode-test-text (current-buffer)) text)))))))))
+
+(ert-deftest opencode-test-result-tables-laid-out-again-in-a-group ()
+  "A table laid out again in a block a closed group hides stays hidden, and the group's line whole."
+  (dolist (insert-first '(nil t))
+    (opencode-test-with-results
+      (opencode-test-with-transcript
+          (append (list (opencode-test-prompt "msg_g01u" "Question 1")
+                        (opencode-test-step "msg_g01a"
+                                            (opencode-test-group-tool "call_g01r" "read" "completed"
+                                                                      '((path . "README.md")))
+                                            (opencode-test-group-tool "call_g01l" "lists_set" "completed"
+                                                                      '((review . t)))
+                                            '((type . "text") (text . "Answer 1.")))
+                        (opencode-test-idle "msg_g01i"))
+                  (opencode-test-group-turn 2))
+        (let ((opencode-render-table-function
+               (lambda (beg end)
+                 (opencode-test-rewrite-table beg end)
+                 (opencode-test-mark-table beg end)))
+              (opencode-rerender-tables-function
+               (lambda () (opencode-test-reflow-tables insert-first)))
+              (opencode-test-result-table "| # | Item |\n|---|---|\n| 1 | whole |"))
+          (with-current-buffer (opencode-test-open (opencode-test-session))
+            (let* ((block (opencode-block "call_g01l"))
+                   (group (overlay-get block 'opencode-group))
+                   (closed (opencode-test-visible-text)))
+              (should group)
+              (should-not (overlay-get block 'opencode-expanded))
+              ;; Its group opened, the call opened, the group closed again over it.
+              (opencode-expand-block group)
+              (opencode-expand-block block)
+              (should (string-search "WHOLE" (opencode-test-visible-text)))
+              (opencode-collapse-block group)
+              (should (equal (opencode-test-visible-text) closed))
+              (opencode--rerender-tables)
+              (should (equal (opencode-test-visible-text) closed))
+              (should (= (overlay-end (opencode--group-body group)) (1- (opencode--block-end block))))
+              ;; Opened again, the table shows once, the call's own.
+              (opencode-expand-block group)
+              (should (eql (opencode-test-count "WHOLE" (opencode-test-visible-text)) 1))
+              (opencode-collapse-block block)
+              (should-not (string-search "WHOLE" (opencode-test-text (current-buffer)))))))))))
 
 (ert-deftest opencode-test-structured-argument-described ()
   "A call whose only argument is a list or an object is described by its JSON, not as Lisp."

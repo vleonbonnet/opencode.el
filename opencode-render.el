@@ -1608,12 +1608,18 @@ which must begin after and end before any other text written anew."
         (set-marker start nil)
         (set-marker end nil)))))
 
+(defvar opencode-tables-reflowed-hook nil
+  "Normal hook run in a session buffer once its rendered tables were laid out again.
+For what is placed by where a table ends, as the overlay hiding the
+blocks of a group is.")
+
 (defun opencode--rerender-tables (&rest _)
   "Reflow rendered tables after a window resize, keeping the stream markers.
 Markers are restored by their distance from the end of the buffer, which
 a change before them does not alter, and so are the points following
 output.  The expansions of blocks keep the tables they hold (see
-`opencode-call-keeping-extents')."
+`opencode-call-keeping-extents'), and `opencode-tables-reflowed-hook'
+runs once they are laid out."
   (when opencode-rerender-tables-function
     (let* ((process (get-buffer-process (current-buffer)))
            (markers (delq nil (list (and process (process-mark process))
@@ -1621,7 +1627,8 @@ output.  The expansions of blocks keep the tables they hold (see
            (distances (mapcar (lambda (marker) (- (point-max) marker)) markers)))
       (opencode-keeping-followers
         (let ((inhibit-read-only t))
-          (opencode-call-keeping-extents opencode-rerender-tables-function)))
+          (opencode-call-keeping-extents opencode-rerender-tables-function)
+          (run-hooks 'opencode-tables-reflowed-hook)))
       (cl-mapc (lambda (marker distance)
                  (if (and process (eq marker (process-mark process)))
                      (opencode-move-pmark (- (point-max) distance))

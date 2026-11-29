@@ -90,11 +90,11 @@ its calls.  It returns the text the call shows as its result once it
 completed, or nil to show the call as any other.
 
 A call that shows a result shows it open, in place of its usual
-expansion, and stays open in earlier turns: it is neither collapsed
-with its turn nor gathered in a group.  A call of a code mode program
-shows it under its line in the program's block, which stays open with
-it.  The text is read as Markdown unless marked with
-`opencode-fontify-as'.
+expansion, while its turn is the latest.  It closes as its turn becomes
+an earlier one and joins a group there, as a code mode program does;
+opened again, it shows the result.  A call of a code mode program shows
+it under its line in the program's block.  The text is read as Markdown
+unless marked with `opencode-fontify-as'.
 
 A function may answer from what its package knows rather than from the
 call alone; `opencode-refresh-tool-blocks' then draws the calls again
@@ -758,24 +758,22 @@ Each is (SET ANCHOR), SET a function of a position putting it back."
 
 (defun opencode--close-programs (from to)
   "Collapse the code mode blocks between FROM and TO, a turn becoming an earlier one.
-But one showing open what a call of its returned, which stays."
+And the calls showing open what they returned, open for that turn alone."
   (dolist (overlay (opencode-tool-blocks))
     (when (and (overlay-get overlay 'opencode-expanded)
                (<= from (overlay-start overlay)) (< (overlay-start overlay) to)
-               (opencode-execute-container-p (opencode-block-data overlay))
-               (not (opencode-block-shows-result-p overlay)))
+               (or (opencode-execute-container-p (opencode-block-data overlay))
+                   (opencode-block-shows-result-p overlay)))
       (opencode-collapse-block overlay))))
 
 (defun opencode-open-replayed-programs ()
   "Expand the code mode blocks of the latest turn written from the service.
 A transcript is written collapsed; those of its latest turn show as
-they did live, and so do the calls showing open what they returned, of
-any turn."
+they did live, and so do its calls showing open what they returned."
   (dolist (overlay (opencode-tool-blocks))
     (when (overlay-get overlay 'opencode-open-pending)
       (overlay-put overlay 'opencode-open-pending nil)
-      (when (and (or (null (opencode--earlier-turn (overlay-start overlay)))
-                     (opencode-block-shows-result-p overlay))
+      (when (and (null (opencode--earlier-turn (overlay-start overlay)))
                  (not (overlay-get overlay 'opencode-group)))
         (opencode-call-preserving-viewport (current-buffer)
                                            (lambda () (opencode-expand-block overlay)))))))
@@ -1017,8 +1015,9 @@ any other call, t when it shows one (see `opencode-tool-result')."
       (and (opencode-tool-result data) t))))
 
 (defun opencode-block-shows-result-p (overlay)
-  "Return non-nil when block OVERLAY shows open what a call of its returned.
-Such a block stays open in earlier turns, and joins no group."
+  "Return non-nil when block OVERLAY shows what a call of its returned.
+In place of the call's usual expansion: open while its turn is the
+latest, and whenever the block is opened afterwards."
   (overlay-get overlay 'opencode-results-shown))
 
 (defun opencode--note-results (overlay)
@@ -1040,28 +1039,31 @@ drawn expanded from then on, those that did and no longer do not."
 
 (defun opencode--settle-results (overlay change)
   "Open or close block OVERLAY as CHANGE, of `opencode--note-results', tells.
-A result that came to show opens the block, once a transcript being
-written is whole (see `opencode-open-replayed-programs'); when none
-shows any more, a program of an earlier turn closes, as its turn did,
-and any other call closes.  A change of what a function answers alone
+A result that came to show opens the block while its turn is the
+latest, once a transcript being written is whole (see
+`opencode-open-replayed-programs'); in an earlier turn the block stays
+as it is, closed with its turn unless the user opened it.  When none
+shows any more, a call of the latest turn that is no program closes: it
+was open for its result.  A change of what a function answers alone
 never opens a block the user closed."
   (when change
     (cond
      ((car change)
-      (if (bound-and-true-p opencode--replaying)
-          (overlay-put overlay 'opencode-open-pending t)
-        (opencode-expand-block overlay)))
+      (cond ((bound-and-true-p opencode--replaying)
+             (overlay-put overlay 'opencode-open-pending t))
+            ((null (opencode--earlier-turn (overlay-start overlay)))
+             (opencode-expand-block overlay))))
      ((and (overlay-get overlay 'opencode-expanded)
            (not (bound-and-true-p opencode--replaying))
-           (or (not (opencode-execute-container-p (opencode-block-data overlay)))
-               (opencode--earlier-turn (overlay-start overlay))))
+           (not (opencode-execute-container-p (opencode-block-data overlay)))
+           (null (opencode--earlier-turn (overlay-start overlay))))
       (opencode-collapse-block overlay)))))
 
 (defun opencode-refresh-block (overlay)
   "Redraw OVERLAY's summary, colors and expanded content after its data changed.
 A block of an earlier turn that becomes able to join a group, or no
 longer is, groups its turn's blocks anew (see `opencode-group-runs').
-A call whose result comes to show opens (see
+A call of the latest turn whose result comes to show opens (see
 `opencode-tool-result-functions')."
   (when (and (overlayp overlay) (overlay-buffer overlay))
     (let ((data (opencode-block-data overlay))
@@ -1594,16 +1596,13 @@ KEY, when given, identifies the block."
 (defun opencode--groupable-p (overlay)
   "Return non-nil when block OVERLAY may join a group of an earlier turn.
 It may once done: a tool call finished and waiting on nobody, reasoning
-ended, a notice; never a group, nor a call showing open what it
-returned (see `opencode-tool-result-functions')."
+ended, a notice; never a group."
   (when (and (overlay-buffer overlay) (overlay-get overlay 'opencode-collapsible))
     (let ((data (opencode-block-data overlay)))
       (pcase (plist-get data :type)
         ('tool (and (member (plist-get data :status) '("completed" "error"))
                     (not (equal (plist-get data :job-state) "running"))
-                    (not (plist-get data :waiting))
-                    ;; What it returned shows, as text of the conversation.
-                    (not (opencode-block-shows-result-p overlay))))
+                    (not (plist-get data :waiting))))
         ('reasoning (plist-get data :ended))
         ('notice t)))))
 
@@ -1676,6 +1675,17 @@ A block expanded or collapsed changes where the last one ends."
               (last (seq-find #'overlay-buffer (reverse (plist-get (opencode-block-data overlay) :members)))))
     (move-overlay body (1- (overlay-end overlay)) (max (1- (overlay-end overlay))
                                                        (1- (opencode--block-end last))))))
+
+(defun opencode--refit-groups ()
+  "Make every group of this buffer hide its blocks as they are now.
+Once tables were laid out again: one ending the expansion of a group's
+last block, written anew, moved where the group's hidden text ends."
+  (dolist (body (overlays-in (point-min) (point-max)))
+    (when-let* ((group (overlay-get body 'opencode-group-of))
+                ((overlay-buffer group)))
+      (opencode--group-fit-body group))))
+
+(add-hook 'opencode-tables-reflowed-hook #'opencode--refit-groups)
 
 (defun opencode--group-show (overlay show)
   "Show the blocks of group OVERLAY when SHOW is non-nil, else hide them."
@@ -1805,7 +1815,8 @@ turn, after the last prompt, gives nil."
   "Group the blocks of the turn that the prompt at PROMPT-START follows.
 That turn runs from the end of the prompt before, or the start of the
 buffer, to PROMPT-START (see `opencode-group-runs').  Its code mode
-programs collapse first, their calls no longer the latest."
+programs collapse first, their calls no longer the latest, and so do
+its calls showing open what they returned."
   (let ((from (or (previous-single-property-change prompt-start 'opencode-prompt) (point-min)))
         (to (copy-marker prompt-start)))
     (opencode-without-undo
