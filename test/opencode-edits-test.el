@@ -86,6 +86,24 @@
              (should-not opencode-test-edits)))
        (delete-file file)))))
 
+(ert-deftest opencode-test-edited-file-recorded-once ()
+  "A file two tool calls spell differently is recorded, and so checked, once."
+  (opencode-test-with-server
+   (let* ((file (make-temp-file "opencode-twice" nil ".txt" "two\n"))
+          (other (concat (file-name-directory file) "./" (file-name-nondirectory file)))
+          (opencode-file-edited-functions nil))
+     (unwind-protect
+         (with-current-buffer (opencode-test-open-empty (opencode-test-scenario "shell"))
+           (let ((opencode-session-status 'busy))
+             (dolist (call `(("call_a" . ,file) ("call_b" . ,other)))
+               (opencode-tool-start (car call) "shell" '((command . "sed -i s/one/two/ x.txt")) "running")
+               (opencode-tool-update (car call) :status "completed"
+                                     :metadata `((status . "completed")
+                                                 (files ((file . ,(cdr call)) (status . "modified")
+                                                         (patch . "@@ -1 +1 @@\n-one\n+two\n"))))))
+             (should (equal opencode--files-edited-this-turn (list (expand-file-name file))))))
+       (delete-file file)))))
+
 (ert-deftest opencode-test-live-edits-run-hooks ()
   "A live turn's edits run the per-file hooks, then the finished hooks report back."
   (opencode-test-with-server

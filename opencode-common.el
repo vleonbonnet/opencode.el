@@ -634,12 +634,15 @@ session's directory as a string, without the file system."
 (defun opencode-resolve-file-reference (file)
   "Return the absolute name of existing regular FILE, else nil.
 Relative names are tried against the project root and `default-directory'.
+The name is as `expand-file-name' spells it, so that a file has one name
+however FILE spelled it: Windows names come with either slash and either
+case of the drive letter.
 A remote service's files are its host's: none resolves here."
   (when (and (stringp file) (not (string-empty-p file)) (opencode-service-files-p))
     (seq-find (lambda (candidate)
                 (and candidate (file-regular-p candidate)))
               (delete-dups
-               (list (and (file-name-absolute-p file) file)
+               (list (and (file-name-absolute-p file) (expand-file-name file))
                      (expand-file-name file (opencode-project-directory))
                      (expand-file-name file default-directory))))))
 
