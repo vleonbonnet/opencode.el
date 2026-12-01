@@ -313,52 +313,121 @@ failure, which its message keeps."
       (with-current-buffer buffer
         (should (eq (plist-get (opencode-block-data (opencode-block key)) :type) 'notice))))))
 
-;; Signed reasoning as Anthropic sends it: the signature's decoded header names the block's kind.
-(defconst opencode-test-signed-reasoning
-  `(((text . "Narrated for the user.") (native (signature . ,(opencode-test-signature "narration"))))
+;; Reasoning parts of one step as the service stores them: a progress
+;; update it marks, one whose signature alone tells it, as stored before
+;; the service marked them, the same two withheld, and withheld thinking.
+;; Anthropic's signature names the kind of its block in its decoded header.
+(defconst opencode-test-progress-reasoning
+  `(((text . "Checking the build first.") (progress . t))
+    ((text . "Narrated for the user.") (native (signature . ,(opencode-test-signature "narration"))))
+    ((text . "") (progress . t))
+    ((text . "") (native (signature . ,(opencode-test-signature "narration"))))
     ((text . "") (native (signature . ,(opencode-test-signature "thinking")))))
-  "Reasoning blocks of one assistant message: narration, then withheld thinking.")
+  "Reasoning parts of one step: two progress updates, then three withheld blocks.")
 
-(defun opencode-test-signed-reasoning-labels (buffer message)
-  "Return how BUFFER shows the signed reasoning blocks of MESSAGE."
+(defun opencode-test-progress-message (id)
+  "Return finished assistant message ID holding `opencode-test-progress-reasoning'."
+  (apply #'opencode-test-step id (mapcar (lambda (part) (cons '(type . "reasoning") part))
+                                         opencode-test-progress-reasoning)))
+
+(defun opencode-test-dispatch-progress (session message)
+  "Stream `opencode-test-progress-reasoning' as assistant MESSAGE of SESSION.
+As the service streams them, only the end of a block tells its kind."
+  (opencode-test-dispatch
+   (cl-loop for part in opencode-test-progress-reasoning
+            for ordinal from 0
+            for base = `((sessionID . ,session) (assistantMessageID . ,message) (ordinal . ,ordinal))
+            append `(((type . "session.reasoning.started") (data ,@base))
+                     ,@(unless (string-empty-p (alist-get 'text part))
+                         `(((type . "session.reasoning.delta") (data ,@base (delta . ,(alist-get 'text part))))))
+                     ((type . "session.reasoning.ended") (data ,@base ,@part))))))
+
+(defun opencode-test-progress-shown (buffer message)
+  "Return how BUFFER shows the parts of `opencode-test-progress-reasoning' in MESSAGE.
+For each, t when it shows as prose, else the kind its block names."
   (with-current-buffer buffer
-    ;; Narration is prose: no reasoning block holds it, replayed or live.
-    (list (let ((block (opencode-block (opencode-reasoning-key message 0))))
-            (or (null block) (overlay-get block 'opencode-narration)))
-          (plist-get (opencode-block-data (opencode-block (opencode-reasoning-key message 1))) :hidden-kind)
-          (and (string-match-p "Narrated for the user\\." (opencode-test-text buffer)) t))))
+    (cl-loop for ordinal below (length opencode-test-progress-reasoning)
+             for block = (opencode-block (opencode-reasoning-key message ordinal))
+             collect (or (overlay-get block 'opencode-progress-update)
+                         (plist-get (opencode-block-data block) :hidden-kind)))))
 
-(ert-deftest opencode-test-signed-reasoning ()
-  "Narration shows as prose and withheld thinking by its kind, replayed or live."
-  (opencode-test-with-server
-    (let* ((id (opencode-test-scenario "reasoning"))
-           (messages (alist-get 'data (opencode-test-fixture (format "messages-%s.json" id))))
-           (assistant (seq-find (lambda (message) (equal (alist-get 'type message) "assistant")) messages))
-           (message (alist-get 'id assistant))
-           (signed (mapcar (lambda (message)
-                             (if (eq message assistant)
-                                 (cons (cons 'content (mapcar (lambda (block) (cons '(type . "reasoning") block))
-                                                              opencode-test-signed-reasoning))
-                                       (assq-delete-all 'content (copy-alist message)))
-                               message))
-                           messages))
-           (opencode-test-routes
-            (cons (list 'get "/message\\'" (lambda (_) `((data . ,signed) (cursor))))
-                  opencode-test-routes)))
-      (should (equal (opencode-test-signed-reasoning-labels (opencode-test-open id) message)
-                     '(t "thinking" t)))
-      (kill-buffer (gethash id opencode-session-buffers))
-      (let ((live (opencode-test-open-empty id)))
-        (seq-do-indexed
-         (lambda (block ordinal)
-           (let ((base `((sessionID . ,id) (assistantMessageID . ,message) (ordinal . ,ordinal))))
-             (opencode-test-dispatch
-              `(((type . "session.reasoning.started") (data ,@base (native . ,(alist-get 'native block))))
-                ,@(unless (string-empty-p (alist-get 'text block))
-                    `(((type . "session.reasoning.delta") (data ,@base (delta . ,(alist-get 'text block))))))
-                ((type . "session.reasoning.ended") (data ,@base ,@block))))))
-         opencode-test-signed-reasoning)
-        (should (equal (opencode-test-signed-reasoning-labels live message) '(t "thinking" t)))))))
+(defun opencode-test-check-progress (buffer message)
+  "Check how BUFFER shows the progress updates of MESSAGE, and those withheld."
+  (should (equal (opencode-test-progress-shown buffer message)
+                 '(t t "progress update" "progress update" "thinking")))
+  (with-current-buffer buffer
+    (let ((text (opencode-test-text buffer))
+          (label (substring-no-properties (opencode-progress-update-label))))
+      (should (equal label (concat opencode-progress-update-icon
+                                   " progress update · summary; only the agent has the full note\n")))
+      ;; Each one shows under its label.
+      (dolist (prose '("Checking the build first." "Narrated for the user."))
+        (should (string-search (concat label prose) text))
+        (let ((at (opencode-test-find prose)))
+          ;; The label is verbatim in its face, the text Markdown, both its message's.
+          (should (equal (opencode-fontify-kinds (- at (length label))) '(verbatim)))
+          (should (eq (get-text-property (- at (length label)) 'font-lock-face) 'opencode-progress-update))
+          (should-not (opencode-fontify-kinds at))
+          (should (equal (opencode-message-at at) message))
+          (should (equal (opencode-message-at (- at (length label))) message))))
+      ;; The latest one is where the latest answer starts, its label first.
+      (should (= opencode-last-response-start (- (opencode-test-find "Narrated for the user.") (length label))))
+      ;; Withheld, a progress update is a block saying so, in the attention face.
+      (dolist (ordinal '(2 3))
+        (let* ((block (opencode-block (opencode-reasoning-key message ordinal)))
+               (summary (opencode-test-summary-text block)))
+          (should (string-match-p "progress update +hidden\\'" summary))
+          (should (eq (get-text-property (+ (overlay-start block) (string-search "hidden" summary))
+                                         'font-lock-face)
+                      'opencode-attention))))
+      (should-not (string-search "narration" text)))))
+
+(ert-deftest opencode-test-progress-updates ()
+  "A progress update shows as prose under its label, live as replayed, from its mark or signature.
+Withheld, it shows as a block of its kind, as withheld thinking does."
+  (opencode-test-with-transcript (list (opencode-test-progress-message "msg_progress"))
+    (let* ((id (opencode-test-session))
+           (replayed (opencode-test-open id)))
+      (opencode-test-check-progress replayed "msg_progress")
+      (let ((text (opencode-test-text replayed)))
+        (kill-buffer replayed)
+        (let ((live (opencode-test-open-empty id)))
+          (opencode-test-turn id "started")
+          (opencode-test-dispatch-progress id "msg_progress")
+          (opencode-test-turn id "succeeded")
+          (opencode-test-check-progress live "msg_progress")
+          (should (equal (opencode-test-text live) text)))))))
+
+(ert-deftest opencode-test-progress-updates-grouped ()
+  "Once a later prompt is written, a group counts the progress updates withheld by their name."
+  (opencode-test-with-transcript (list (opencode-test-prompt "msg_progress_p1" "Check the build.")
+                                       (opencode-test-progress-message "msg_progress")
+                                       (opencode-test-idle "msg_progress_i1")
+                                       (opencode-test-prompt "msg_progress_p2" "Go on."))
+    (with-current-buffer (opencode-test-open (opencode-test-session))
+      (let ((groups (seq-filter #'opencode-group-p (overlays-in (point-min) (point-max)))))
+        (should (length= groups 1))
+        (should (string-suffix-p "3 blocks  2 progress update · 1 thinking"
+                                 (opencode-test-summary-text (car groups))))))))
+
+(ert-deftest opencode-test-progress-updates-upgraded ()
+  "Loaded over a version that called them narration, the progress updates shown are named anew."
+  (opencode-test-with-transcript (list (opencode-test-progress-message "msg_progress"))
+    (with-current-buffer (opencode-test-open (opencode-test-session))
+      (let ((prose (opencode-block (opencode-reasoning-key "msg_progress" 0)))
+            (withheld (opencode-block (opencode-reasoning-key "msg_progress" 2))))
+        ;; As that version left them.
+        (overlay-put prose 'opencode-progress-update nil)
+        (overlay-put prose 'opencode-narration t)
+        (overlay-put withheld 'opencode-data (plist-put (opencode-block-data withheld) :hidden-kind "narration"))
+        (opencode-replace-summary withheld (opencode-block-summary withheld))
+        (should (string-search "narration" (opencode-test-summary-text withheld)))
+        (opencode-blocks-upgrade)
+        (should (overlay-get prose 'opencode-progress-update))
+        (should (string-match-p "progress update +hidden\\'" (opencode-test-summary-text withheld)))
+        ;; Relabelling dropped thinking leaves the prose alone.
+        (opencode-reasoning-mark-dropped (opencode-reasoning-key "msg_progress" 0) '((reason . "test")))
+        (should (overlay-get prose 'opencode-progress-update))))))
 
 (ert-deftest opencode-test-own-prompt-not-echoed ()
   "A prompt sent from Emacs is not rendered again when the server echoes it."

@@ -66,7 +66,7 @@
 
 (defface opencode-attention
   '((t :inherit warning))
-  "Anything waiting on the user: permissions, questions, withheld narration."
+  "Anything waiting on the user: permissions, questions, withheld progress updates."
   :group 'opencode-faces)
 
 (defface opencode-prompt
@@ -77,6 +77,14 @@
 (defface opencode-notice
   '((t :inherit shadow))
   "Transcript notices such as agent switches and instruction updates."
+  :group 'opencode-faces)
+
+(defface opencode-progress-update
+  '((t :inherit opencode-notice :slant italic))
+  "Label heading a progress update, of which the transcript shows a summary.
+Dimmed as a notice is, and slanted as the summary of where a session
+stands is: it tells about the text under it, and the conversation
+itself does not hold it."
   :group 'opencode-faces)
 
 (defface opencode-disclosure

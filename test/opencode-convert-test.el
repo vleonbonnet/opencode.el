@@ -46,6 +46,21 @@
     (should (string-match-p "^## Compaction summary\n\n## Objective" history))
     (should (string-match-p "^## System context: Instructions updated" switch))))
 
+(ert-deftest opencode-test-transcript-progress-updates ()
+  "A progress update is named so, its text Markdown, from its mark or its signature alike."
+  (let ((text (opencode-conversation-markdown
+               (list (opencode-test-step
+                      "msg_progress"
+                      '((type . "reasoning") (text . "Checking the build.") (progress . t))
+                      `((type . "reasoning") (text . "Narrated.")
+                        (native (signature . ,(opencode-test-signature "narration"))))
+                      '((type . "reasoning") (text . "") (progress . t))
+                      '((type . "reasoning") (text . "Pondering.")))))))
+    (should (string-search "### Progress update (summary)\n\nChecking the build.\n\n" text))
+    (should (string-search "### Progress update (summary)\n\nNarrated.\n\n" text))
+    (should (string-search "### Reasoning\n\n```text\nPondering.\n```" text))
+    (should (length= (split-string text "### Progress update") 3))))
+
 (ert-deftest opencode-test-copy-conversation ()
   "The transcript of the current session lands in the kill ring."
   (opencode-test-with-server

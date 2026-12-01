@@ -1825,18 +1825,22 @@ deltas were missed, are shown once they end."
         ("reasoning"
          (let ((text (alist-get 'text item))
                (native (alist-get 'native item))
+               (progress (alist-get 'progress item))
                (key (opencode-reasoning-key id reasoning-ordinal)))
            (cond
-            ((opencode-narration-p text native)
+            ((opencode-progress-update-p text native progress)
              (opencode-open-block 'text)
-             (opencode--output-message (string-trim text) id)
-             (opencode-buttonize-output-end)
+             (let ((start (opencode-pmark)))
+               (opencode--output-message (opencode-progress-update-prose text) id)
+               (opencode-buttonize-output-end)
+               (opencode-progress-update-mark key start (opencode-pmark))
+               (opencode-set-last-response-start start))
              (when open
                (puthash key (list :text text :done t) opencode--text-blocks)))
             ((or (not (string-empty-p (or text "")))
-                 (opencode-reasoning-hidden-kind text native))
+                 (opencode-reasoning-hidden-kind text native progress))
              (opencode-open-block 'reasoning)
-             (opencode-reasoning-end key text native))
+             (opencode-reasoning-end key text native progress))
             (open (opencode--await-part key))))
          (cl-incf reasoning-ordinal))
         ("tool"
@@ -2182,14 +2186,15 @@ A block whose earlier deltas were missed is written whole now."
 (defun opencode--reasoning-ended-p (overlay)
   "Return non-nil when reasoning block OVERLAY is shown whole."
   (and overlay
-       (or (overlay-get overlay 'opencode-narration)
+       (or (overlay-get overlay 'opencode-progress-update)
            (plist-get (opencode-block-data overlay) :ended))))
 
 (defun opencode--event-reasoning (event)
   "Handle the `session.reasoning.*' EVENT.
 A block is written once it has content: providers that keep their
 reasoning encrypted stream empty blocks, which replay omits too.  One
-whose earlier deltas were missed is written whole once it ends."
+whose earlier deltas were missed is written whole once it ends.  Only
+its end tells a progress update (see `opencode-progress-update-p')."
   (opencode--on-session-event event
     (let ((key (opencode-reasoning-key (alist-get 'assistantMessageID data)
                                        (alist-get 'ordinal data))))
@@ -2210,17 +2215,18 @@ whose earlier deltas were missed is written whole once it ends."
              (opencode-reasoning-append key (alist-get 'delta data))))
           ("session.reasoning.ended"
            (let ((text (alist-get 'text data))
-                 (native (alist-get 'native data)))
+                 (native (alist-get 'native data))
+                 (progress (alist-get 'progress data)))
              (remhash key opencode--reasoning-native)
              (when (hash-table-p opencode--awaited-parts)
                (remhash key opencode--awaited-parts))
              (when (or (opencode-block key)
                        (not (string-empty-p (or text "")))
-                       (opencode-reasoning-hidden-kind text native))
+                       (opencode-reasoning-hidden-kind text native progress))
                (unless (opencode-block key)
                  (opencode-align-finished-tables t)
-                 (opencode-open-block (if (opencode-narration-p text native) 'text 'reasoning)))
-               (opencode-reasoning-end key text native)))))))))
+                 (opencode-open-block (if (opencode-progress-update-p text native progress) 'text 'reasoning)))
+               (opencode-reasoning-end key text native progress)))))))))
 
 (defun opencode--event-tool (event)
   "Handle the `session.tool.*' EVENT.

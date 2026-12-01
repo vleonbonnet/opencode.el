@@ -58,13 +58,19 @@
      "\n\n")))
 
 (defun opencode--conversation-content (item)
-  "Return Markdown for assistant content ITEM, or nil when it has nothing to show."
+  "Return Markdown for assistant content ITEM, or nil when it has nothing to show.
+A progress update is text for the user, of which the provider returned
+a summary: it shows as Markdown, as the session buffer shows it."
   (let-alist item
     (pcase .type
       ("text" (and .text (not (string-empty-p .text)) .text))
-      ;; Withheld reasoning arrives encrypted, with no text.
-      ("reasoning" (and .text (not (string-empty-p .text))
-                        (concat "### Reasoning\n\n" (opencode-fenced-block .text "text"))))
+      ("reasoning"
+       (cond
+        ((opencode-progress-update-p .text .native .progress)
+         (concat "### Progress update (summary)\n\n" (string-trim .text)))
+        ;; Withheld reasoning arrives encrypted, with no text.
+        ((and .text (not (string-empty-p .text)))
+         (concat "### Reasoning\n\n" (opencode-fenced-block .text "text")))))
       ("tool" (opencode--conversation-tool item)))))
 
 (defun opencode--conversation-user (message)

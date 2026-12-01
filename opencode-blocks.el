@@ -29,9 +29,10 @@
 ;; - A reasoning block shows its size and a one-line preview, updated on
 ;;   every streamed delta.  Anthropic can return a block only as a
 ;;   signature; its undocumented header names the kind, so such blocks
-;;   read "thinking hidden" or, in the attention face, "narration
-;;   hidden".  Delivered narration is text meant for the user and is
-;;   shown as prose once its signature arrives.
+;;   read "thinking hidden" or, in the attention face, "progress update
+;;   hidden".  A progress update is a note the agent wrote for the user,
+;;   of which the provider returns only a summary: it is shown as prose
+;;   once it ends, under a label saying so.
 ;; - A tool block shows an icon, a boxed kind and a description, colored
 ;;   by status: blue while running, orange while waiting on the user,
 ;;   the error face on failure.  Formatting a diff or a patch waits for
@@ -785,8 +786,8 @@ they did live, and so do its calls showing open what they returned."
 (defun opencode-reasoning-block-kind (native)
   "Return the block kind named by the Anthropic signature in reasoning NATIVE data.
 The decoded header names the type as a length-prefixed string such as
-\"thinking\" or \"narration\".  The format is undocumented; an unknown
-or malformed header gives nil."
+\"thinking\" or \"narration\", the kind of a progress update.  The
+format is undocumented; an unknown or malformed header gives nil."
   (let ((signature (alist-get 'signature native)))
     (when (stringp signature)
       (let ((head (ignore-errors
@@ -799,16 +800,43 @@ or malformed header gives nil."
                      (= (aref (match-string 1 head) 0) (length (match-string 2 head))))
             (match-string 2 head)))))))
 
-(defun opencode-reasoning-hidden-kind (text native)
-  "Return the kind of a reasoning block whose TEXT the provider withheld.
-Nil unless TEXT is empty and its NATIVE data carries a readable signature."
-  (when (string-empty-p (or text ""))
-    (opencode-reasoning-block-kind native)))
+(defconst opencode-progress-update-kind "progress update"
+  "Kind of a reasoning block that is a progress update, as the transcript names it.
+A progress update is a note a Claude model writes for the user before a
+tool call; the provider returns it as a thinking block, and its text as
+a summary of a sentence or two.")
 
-(defun opencode-narration-p (text native)
-  "Return non-nil when reasoning TEXT with NATIVE data is narration for the user."
+(defconst opencode-progress-update-icon "\xf0e5" ; nf-fa-comment_o
+  "Icon of a progress update, in its label and in the box of one withheld.")
+
+(defun opencode-reasoning-progress-p (native &optional progress)
+  "Return non-nil when a reasoning block is a progress update.
+PROGRESS is the service's mark of one, on the event ending the block and
+on its stored part.  Parts stored before the service marked them have
+none: the kind the signature in NATIVE data names tells instead."
+  (or (and progress t)
+      (equal (opencode-reasoning-block-kind native) "narration")))
+
+(defun opencode-reasoning-hidden-kind (text native &optional progress)
+  "Return the kind of a reasoning block whose TEXT the provider withheld.
+That is `opencode-progress-update-kind' for a progress update, PROGRESS
+or NATIVE telling it (see `opencode-reasoning-progress-p'), else the
+kind NATIVE's signature names, such as \"thinking\".  Nil unless TEXT
+is empty and the kind known."
+  (when (string-empty-p (or text ""))
+    (if (opencode-reasoning-progress-p native progress)
+        opencode-progress-update-kind
+      (opencode-reasoning-block-kind native))))
+
+(defun opencode-progress-update-p (text native &optional progress)
+  "Return non-nil when reasoning TEXT is a progress update the transcript shows.
+PROGRESS and NATIVE tell a progress update (see
+`opencode-reasoning-progress-p'); one whose TEXT the provider withheld
+shows as a block of its kind instead."
   (and (not (string-empty-p (or text "")))
-       (equal (opencode-reasoning-block-kind native) "narration")))
+       (opencode-reasoning-progress-p native progress)))
+
+(define-obsolete-function-alias 'opencode-narration-p #'opencode-progress-update-p "2.1.0")
 
 (defun opencode-reasoning-preview (text)
   "Return a bounded one-line preview of reasoning TEXT.
@@ -847,18 +875,19 @@ of TEXT is read to fill the summary."
 
 (defun opencode-reasoning-summary (text &optional hidden-kind dropped)
   "Return the summary of a reasoning block with raw TEXT so far.
-HIDDEN-KIND names a block whose text the provider withheld; withheld
-narration was addressed to the user and shows in the attention face.
-DROPPED is the marker of thinking no longer sent to the model signed:
-labelled \"as text\" when its text replaces it, \"dropped\" otherwise."
-  (let* ((narration (equal hidden-kind "narration"))
-         (boxes (opencode-boxed-label (if narration "\xf0e5" "\xf0eb")
+HIDDEN-KIND names a block whose text the provider withheld; a withheld
+progress update was addressed to the user and shows in the attention
+face.  DROPPED is the marker of thinking no longer sent to the model
+signed: labelled \"as text\" when its text replaces it, \"dropped\"
+otherwise."
+  (let* ((progress (equal hidden-kind opencode-progress-update-kind))
+         (boxes (opencode-boxed-label (if progress opencode-progress-update-icon "\xf0eb")
                                       (or hidden-kind "thinking")
-                                      (if narration 'opencode-attention
+                                      (if progress 'opencode-attention
                                         'opencode-reasoning-margin-highlight)))
          (detail (cond
-                  (narration (propertize "hidden" 'face 'opencode-attention
-                                         'font-lock-face 'opencode-attention))
+                  (progress (propertize "hidden" 'face 'opencode-attention
+                                        'font-lock-face 'opencode-attention))
                   (hidden-kind "hidden")
                   (t (let ((preview (opencode-reasoning-preview text)))
                        (format "(%d chars) %s" (length text)
@@ -1175,8 +1204,8 @@ Each receives the block data and returns a string, or nil to defer.")
          (let* ((hidden (plist-get data :hidden-kind))
                 (dropped (plist-get data :dropped))
                 (content (cond
-                          ((equal hidden "narration")
-                           "The provider returned this narration encrypted, so its text never reached OpenCode.  Ask the agent to repeat it as plain text.")
+                          ((equal hidden opencode-progress-update-kind)
+                           "The provider returned this progress update encrypted, so its text never reached OpenCode.  Ask the agent to repeat it as plain text.")
                           (hidden (format "The provider returned this %s block encrypted, so its text never reached OpenCode." hidden))
                           (t (plist-get data :text)))))
            (if dropped
@@ -1411,12 +1440,14 @@ TAB does in the TUI; that is `opencode-cycle-agent'."
 
 ;;;; Reasoning blocks
 
-(defun opencode-reasoning-start (key &optional text native)
-  "Write a collapsed reasoning block for KEY with TEXT and NATIVE data; return it."
+(defun opencode-reasoning-start (key &optional text native progress)
+  "Write a collapsed reasoning block for KEY with TEXT and NATIVE data; return it.
+PROGRESS is the service's mark of a progress update, see
+`opencode-reasoning-hidden-kind'."
   (opencode-blocks-ensure)
   (or (opencode-block key)
       (let* ((text (or text ""))
-             (hidden (opencode-reasoning-hidden-kind text native))
+             (hidden (opencode-reasoning-hidden-kind text native progress))
              (overlay (opencode-insert-collapsed
                        (opencode-reasoning-summary text hidden)
                        'opencode-reasoning-margin-highlight
@@ -1429,12 +1460,45 @@ TAB does in the TUI; that is `opencode-cycle-agent'."
   (when-let* ((overlay (opencode-block key)))
     (opencode-block-update overlay :text (concat (plist-get (opencode-block-data overlay) :text) delta))))
 
-(defun opencode--show-narration (overlay text)
-  "Replace narration block OVERLAY with its TEXT as prose.
-Its signature only arrives at completion, after a provisional thinking
-block was shown; an expanded copy goes too.  Points in the block stay
-at its start, and those following output after it, as
-`opencode-call-preserving-viewport' keeps them."
+(defun opencode-reasoning-key-message (key)
+  "Return the ID of the assistant message of reasoning block KEY."
+  (substring key 0 (string-match-p "/r/[0-9]+\\'" key)))
+
+(defun opencode-progress-update-label ()
+  "Return the line heading a progress update the transcript shows.
+It tells what the text under it is: the provider's summary of a note
+the agent wrote for the user, which only the agent has whole."
+  (opencode-fontify-as
+   (propertize (concat opencode-progress-update-icon " " opencode-progress-update-kind
+                       " · summary; only the agent has the full note\n")
+               'font-lock-face 'opencode-progress-update
+               'help-echo "The agent wrote this note for you before a tool call, and the \
+provider returned only a summary of it, a sentence or two.  The agent reads the full \
+note on later requests, so it may refer to what the summary leaves out.")
+   'verbatim))
+
+(defun opencode-progress-update-prose (text)
+  "Return progress update TEXT as the transcript shows it, under its label.
+TEXT is read as Markdown, as an answer is."
+  (concat (opencode-progress-update-label) (string-trim text)))
+
+(defun opencode-progress-update-mark (key start end)
+  "Record that the progress update of reasoning block KEY shows from START to END.
+Its overlay stands for the block, which events updating a reasoning
+block of KEY then leave alone; return it."
+  (let ((overlay (make-overlay start end nil t nil)))
+    (overlay-put overlay 'opencode-progress-update t)
+    (overlay-put overlay 'opencode-data (list :type 'progress-update :key key))
+    (puthash key overlay opencode--blocks)
+    overlay))
+
+(defun opencode--show-progress-update (overlay text)
+  "Replace reasoning block OVERLAY of a progress update with its TEXT as prose.
+Its kind is only known once it ends, after a provisional thinking block
+was shown; an expanded copy goes too.  The prose is written as from the
+transcript, under its label (see `opencode-progress-update-prose').
+Points in the block stay at its start, and those following output
+after it, as `opencode-call-preserving-viewport' keeps them."
   (let* ((content (overlay-get overlay 'opencode-content-overlay))
          (start (overlay-start overlay))
          (end (if (and content (overlay-buffer content)) (overlay-end content) (overlay-end overlay)))
@@ -1452,29 +1516,31 @@ at its start, and those following output after it, as
                               (and (> start (1+ (point-min)))
                                    (equal (buffer-substring-no-properties (- start 2) start) "\n\n")))
                           "" "\n"))
-              (finish (opencode-insert-output-at start (concat prefix (string-trim text) "\n\n")))
-              (marker (make-overlay start finish nil t nil)))
-         (overlay-put marker 'opencode-narration t)
-         (overlay-put marker 'opencode-data (list :type 'narration :key key))
-         (puthash key marker opencode--blocks)
-         (opencode-set-last-response-start (+ start (length prefix))))))))
+              (from (+ start (length prefix)))
+              (prose (propertize (opencode-progress-update-prose text)
+                                 'opencode-message (opencode-reasoning-key-message key)))
+              (finish (opencode-insert-output-at start (concat prefix prose "\n\n"))))
+         (opencode-progress-update-mark key from (- finish 2))
+         (opencode-set-last-response-start from))))))
 
-(defun opencode-reasoning-end (key text native)
-  "Finish reasoning block KEY with its full TEXT and the provider's NATIVE data."
+(defun opencode-reasoning-end (key text native &optional progress)
+  "Finish reasoning block KEY with its full TEXT and the provider's NATIVE data.
+PROGRESS is the service's mark of a progress update, which shows as
+prose when its text came (see `opencode-progress-update-p')."
   (opencode-blocks-ensure)
-  (let ((overlay (or (opencode-block key) (opencode-reasoning-start key text native))))
-    (unless (overlay-get overlay 'opencode-narration)
-      (if (opencode-narration-p text native)
-          (progn (opencode--show-narration overlay text)
+  (let ((overlay (or (opencode-block key) (opencode-reasoning-start key text native progress))))
+    (unless (overlay-get overlay 'opencode-progress-update)
+      (if (opencode-progress-update-p text native progress)
+          (progn (opencode--show-progress-update overlay text)
                  (setq opencode--last-block-kind 'text))
         (opencode-block-update overlay :text (or text "")
-                               :hidden-kind (opencode-reasoning-hidden-kind text native)
+                               :hidden-kind (opencode-reasoning-hidden-kind text native progress)
                                :ended t)))))
 
 (defun opencode-reasoning-mark-dropped (key dropped)
   "Relabel reasoning block KEY with its DROPPED marker."
   (when-let* ((overlay (opencode-block key)))
-    (unless (overlay-get overlay 'opencode-narration)
+    (unless (overlay-get overlay 'opencode-progress-update)
       (opencode-block-update overlay :dropped dropped))))
 
 ;;;; Tool blocks
@@ -2059,15 +2125,23 @@ tens of milliseconds a slice; the others are fitted when scrolled to."
   "Bring the blocks this session buffer shows to this version's look.
 Earlier versions highlighted a summary's whole line under the mouse,
 and drew its box otherwise; nor did they group the blocks of earlier
-turns.  Points and windows stay at their text."
+turns.  They called a progress update narration: a withheld one is
+named anew, and the prose of one shown keeps standing for its block,
+though without the label written now, until the transcript is written
+again.  Points and windows stay at their text."
   (add-to-invisibility-spec 'opencode-group)
   (opencode-call-preserving-viewport
    (current-buffer)
    (lambda ()
      (opencode-without-undo
        (dolist (overlay (overlays-in (point-min) (point-max)))
+         (when (overlay-get overlay 'opencode-narration)
+           (overlay-put overlay 'opencode-progress-update t))
          (when (and (overlay-get overlay 'opencode-collapsible) (not (opencode-group-p overlay)))
            (overlay-put overlay 'mouse-face nil)
+           (when (equal (plist-get (opencode-block-data overlay) :hidden-kind) "narration")
+             (overlay-put overlay 'opencode-data
+                          (plist-put (opencode-block-data overlay) :hidden-kind opencode-progress-update-kind)))
            (when-let* ((summary (opencode-block-summary overlay)))
              (opencode-replace-summary overlay summary)))))))
   (opencode-group-all-turns))

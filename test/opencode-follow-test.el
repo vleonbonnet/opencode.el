@@ -65,14 +65,13 @@ An offset of 0 is the start of the input; a negative one is in the transcript."
            `(((type . "session.tool.success")
               (data ,@base (content ((type . "text") (text . ,output)))))))))))
 
-(defun opencode-test-dispatch-narration (session message)
-  "Dispatch a narration of assistant MESSAGE in SESSION, first shown as thinking."
-  (let ((base `((sessionID . ,session) (assistantMessageID . ,message) (ordinal . 0)))
-        (native `((signature . ,(opencode-test-signature "narration")))))
+(defun opencode-test-dispatch-progress-update (session message)
+  "Dispatch a progress update of assistant MESSAGE in SESSION, first shown as thinking."
+  (let ((base `((sessionID . ,session) (assistantMessageID . ,message) (ordinal . 0))))
     (opencode-test-dispatch
-     `(((type . "session.reasoning.started") (data ,@base (native . ,native)))
-       ((type . "session.reasoning.delta") (data ,@base (delta . "Narrated for the user.")))
-       ((type . "session.reasoning.ended") (data ,@base (text . "Narrated for the user.") (native . ,native)))))))
+     `(((type . "session.reasoning.started") (data ,@base))
+       ((type . "session.reasoning.delta") (data ,@base (delta . "Updated for the user.")))
+       ((type . "session.reasoning.ended") (data ,@base (text . "Updated for the user.") (progress . t)))))))
 
 (defun opencode-test-dispatch-notices (session)
   "Dispatch events of SESSION that write notices, through every path notices take."
@@ -134,20 +133,20 @@ session's ID, its buffer and the windows, the selected one first."
               (metadata (output . "half way"))))))
     (should (equal (opencode-test-offsets buffer windows) '(0 0 0)))))
 
-(ert-deftest opencode-test-follow-narration ()
-  "Points at the end follow narration replacing the thinking block it was first shown as."
+(ert-deftest opencode-test-follow-progress-update ()
+  "Points at the end follow a progress update replacing the thinking block it was first shown as."
   (opencode-test-with-busy-session (session buffer windows)
-    (let* ((base `((sessionID . ,session) (assistantMessageID . "msg_follow_narration") (ordinal . 0)))
-           (native `((signature . ,(opencode-test-signature "narration")))))
+    (let ((base `((sessionID . ,session) (assistantMessageID . "msg_follow_progress") (ordinal . 0))))
       (opencode-test-dispatch
-       `(((type . "session.reasoning.started") (data ,@base (native . ,native)))
-         ((type . "session.reasoning.delta") (data ,@base (delta . "Narrated for the user.")))))
+       `(((type . "session.reasoning.started") (data ,@base))
+         ((type . "session.reasoning.delta") (data ,@base (delta . "Updated for the user.")))))
       (opencode-test-place buffer 'end windows)
       (opencode-test-dispatch
-       `(((type . "session.reasoning.ended") (data ,@base (text . "Narrated for the user.") (native . ,native)))))
+       `(((type . "session.reasoning.ended") (data ,@base (text . "Updated for the user.") (progress . t)))))
       (should-not (with-current-buffer buffer
-                    (overlay-get (opencode-block (opencode-reasoning-key "msg_follow_narration" 0))
+                    (overlay-get (opencode-block (opencode-reasoning-key "msg_follow_progress" 0))
                                  'opencode-collapsible)))
+      (should (string-search "progress update · summary" (opencode-test-text buffer)))
       (should (equal (opencode-test-offsets buffer windows) '(0 0 0))))))
 
 (ert-deftest opencode-test-follow-table ()
@@ -311,18 +310,19 @@ session's ID, its buffer and the windows, the selected one first."
                   (data (sessionID . ,session) (assistantMessageID . "msg_follow_rewrite")
                         (id . "call_follow_rewrite") (metadata (output . "half way"))))))
               (check start))
-            ;; Narration replaces the thinking block it was first shown as.
-            (let* ((base `((sessionID . ,session) (assistantMessageID . "msg_follow_narrated") (ordinal . 0)))
+            ;; A progress update replaces the thinking block it was first shown as,
+            ;; its kind told by its signature alone, as before the service marked it.
+            (let* ((base `((sessionID . ,session) (assistantMessageID . "msg_follow_updated") (ordinal . 0)))
                    (native `((signature . ,(opencode-test-signature "narration")))))
               (opencode-test-dispatch
                `(((type . "session.reasoning.started") (data ,@base (native . ,native)))
-                 ((type . "session.reasoning.delta") (data ,@base (delta . "Narrated.")))))
+                 ((type . "session.reasoning.delta") (data ,@base (delta . "Updated.")))))
               (let ((start (with-current-buffer buffer
-                             (overlay-start (opencode-block (opencode-reasoning-key "msg_follow_narrated" 0))))))
+                             (overlay-start (opencode-block (opencode-reasoning-key "msg_follow_updated" 0))))))
                 (place (+ start 2))
                 (opencode-test-dispatch
-                 `(((type . "session.reasoning.ended") (data ,@base (text . "Narrated.") (native . ,native)))))
-                (should (string-search "Narrated." (opencode-test-text buffer)))
+                 `(((type . "session.reasoning.ended") (data ,@base (text . "Updated.") (native . ,native)))))
+                (should (string-search "Updated." (opencode-test-text buffer)))
                 (check start)))))))))
 
 (ert-deftest opencode-test-follow-table-reflow ()
@@ -372,7 +372,7 @@ session's ID, its buffer and the windows, the selected one first."
                                 (lambda () (opencode-test-turn session "started"))
                                 (lambda () (opencode-test-answer session "msg_follow_more" "| a | b |\n|-|-|\n| 1 | 2"))
                                 (lambda () (opencode-test-dispatch-tool session "msg_follow_more" "call_follow_more" "done"))
-                                (lambda () (opencode-test-dispatch-narration session "msg_follow_more"))
+                                (lambda () (opencode-test-dispatch-progress-update session "msg_follow_more"))
                                 (lambda () (opencode-test-turn session "succeeded"))))
               (funcall step)
               (should (equal (opencode-test-follow-places buffer windows) places)))))))))

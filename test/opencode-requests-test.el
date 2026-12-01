@@ -503,6 +503,150 @@
         (should (seq-some (lambda (summary) (string-match-p "Color → blue; Fruits → apple, plum" summary))
                           summaries))))))
 
+(defconst opencode-test-question-body
+  "Justin asked whether hardening goes to the QSRR.
+
+Draft reply:
+
+> Hi Justin, **yes**: it goes in section 5.
+
+| Choice | Effect |
+|---|---|
+| Post | Sends it now |"
+  "Markdown body of the question `opencode-test-question-with-body' asks.")
+
+(defun opencode-test-question-with-body (session message call &optional field)
+  "Dispatch question CALL of assistant MESSAGE in SESSION, its question with a body, then its form.
+The form's only field is FIELD's when given, else the one asking the
+question, which carries the body too.  Return the form."
+  (let* ((base `((sessionID . ,session) (assistantMessageID . ,message) (id . ,call)))
+         (question `((question . "Post the reply above?") (header . "Reply")
+                     (body . ,opencode-test-question-body)
+                     (options ((label . "Post it") (description . "Send it as written"))
+                              ((label . "Edit first")))))
+         (form `((id . "frm_body") (sessionID . ,session) (title . "Questions")
+                 (metadata (kind . "question") (tool (messageID . ,message) (id . ,call)))
+                 (fields ,(or field
+                              `((key . "q0") (title . "Reply") (description . "Post the reply above?")
+                                (body . ,opencode-test-question-body) (type . "string") (custom . t)
+                                (options ((value . "Post it") (label . "Post it")
+                                          (description . "Send it as written"))
+                                         ((value . "Edit first") (label . "Edit first")))))))))
+    (opencode-test-dispatch
+     `(((type . "session.step.started") (data (sessionID . ,session) (assistantMessageID . ,message)))
+       ((type . "session.tool.input.started") (data ,@base (name . "question")))
+       ((type . "session.tool.called") (data ,@base (input (questions ,question))))
+       ((type . "form.created") (data (form . ,form)))))
+    form))
+
+(defun opencode-test-check-question-body (block answered)
+  "Check that question BLOCK's expansion shows its body as Markdown before the question.
+ANSWERED tells that the expansion shows the answers rather than the keys."
+  (should (overlay-get block 'opencode-expanded))
+  (let* ((content (overlay-get block 'opencode-content-overlay))
+         (start (overlay-start content))
+         (text (buffer-substring-no-properties start (overlay-end content)))
+         (body (+ start (string-search "Justin asked" text)))
+         (question (+ start (string-search "❓ Post the reply above?" text))))
+    (should (string-prefix-p "Justin asked whether hardening goes to the QSRR.\n\nDraft reply:\n\n> Hi Justin," text))
+    (should (string-search (if answered "  ✓  Post it" "  1  Post it") text))
+    (should (< body question))
+    ;; The question is verbatim, the body Markdown, its table laid out as an answer's.
+    (should (equal (opencode-fontify-kinds question) '(verbatim)))
+    (should-not (opencode-fontify-kinds body))
+    (should (string-search "|Choice|Effect      |\n|------|------------|\n|Post  |Sends it now|" text))
+    (font-lock-ensure start (overlay-end content))
+    (should (memq 'markdown-ts-bold (ensure-list (get-text-property (+ start (string-search "yes" text)) 'face))))
+    (should-not (get-text-property question 'face))))
+
+(ert-deftest opencode-test-question-body ()
+  "A question's body shows whole before it, as Markdown, while it waits and once answered, live as replayed."
+  (opencode-test-with-server
+    (let* ((id (opencode-test-scenario "question"))
+           (buffer (opencode-test-open-empty id)))
+      (opencode-test-turn id "started")
+      (opencode-test-question-with-body id "msg_body" "call_body")
+      (with-current-buffer buffer
+        (opencode-test-check-question-body (opencode-block "call_body") nil))
+      (opencode-test-dispatch
+       `(((type . "form.replied") (data (sessionID . ,id) (id . "frm_body")))
+         ((type . "session.tool.success")
+          (data (sessionID . ,id) (assistantMessageID . "msg_body") (id . "call_body")
+                (content ((type . "text") (text . "Answered.")))
+                (metadata (answers ("Post it")))))))
+      (with-current-buffer buffer
+        (let ((block (opencode-block "call_body")))
+          (should-not (overlay-get block 'opencode-expanded))
+          (opencode-expand-block block)
+          (opencode-test-check-question-body block t)))))
+  ;; Replayed, the call's input carries the body.
+  (opencode-test-with-transcript
+      (list (opencode-test-step "msg_body"
+                                `((type . "tool") (id . "call_body") (name . "question")
+                                  (state (status . "completed")
+                                         (input (questions ((question . "Post the reply above?") (header . "Reply")
+                                                            (body . ,opencode-test-question-body)
+                                                            (options ((label . "Post it"))
+                                                                     ((label . "Edit first"))))))
+                                         (content ((type . "text") (text . "Answered.")))
+                                         (metadata (answers ("Post it")))))))
+    (with-current-buffer (opencode-test-open (opencode-test-session))
+      (let ((block (opencode-block "call_body")))
+        (opencode-expand-block block)
+        (opencode-test-check-question-body block t)))))
+
+(ert-deftest opencode-test-question-body-in-transient ()
+  "The question transient shows the body before the question: whole when no window shows its block, else cut."
+  (opencode-test-with-server
+    (let* ((id (opencode-test-scenario "question"))
+           (buffer (opencode-test-open-empty id)))
+      (opencode-test-turn id "started")
+      (opencode-test-question-with-body id "msg_body" "call_body")
+      ;; Answered in place, the menu holds the body whole, which its keys scroll.
+      (opencode-test-in-place id
+        (opencode-respond-session id nil t)
+        (should (opencode-transient-displayed-p 'opencode-question-transient))
+        (let ((heading (substring-no-properties opencode-question--heading)))
+          (should (string-search (concat opencode-test-question-body "\n\nPost the reply above?") heading))
+          (should-not (string-search "the rest shows" heading)))
+        (should (buffer-local-value 'word-wrap transient--buffer))
+        (opencode-test-keys "C-g"))
+      ;; Answered where the transcript shows its block, the menu shows what fits.
+      (let ((opencode-question-body-height 4))
+        (opencode-test-with-transients buffer
+          (with-current-buffer buffer (opencode-respond))
+          (should (opencode-transient-displayed-p 'opencode-question-transient))
+          (should (equal (substring-no-properties opencode-question--heading)
+                         (concat "Justin asked whether hardening goes to the QSRR.\n\nDraft reply:\n"
+                                 "… the rest shows in the question's block in the transcript, which C-v and M-v scroll"
+                                 "\n\nPost the reply above?")))
+          (should (eq (get-text-property 0 'face (car (last (split-string opencode-question--heading "\n"))))
+                      'transient-heading))
+          (opencode-test-keys "1")))
+      (should (equal (car (opencode-test-requests-to 'post "/form/frm_body/reply"))
+                     '((answer (q0 . "Post it"))))))))
+
+(ert-deftest opencode-test-form-field-body ()
+  "A field of another form shows its body above the line of its prompt, where its description shows."
+  (opencode-test-with-server
+    (let* ((id (opencode-test-scenario "read-tools"))
+           (buffer (opencode-test-open-empty id))
+           (form (copy-tree (opencode-test-tool-form "call_none")))
+           (prompts nil))
+      (setf (alist-get 'body (car (alist-get 'fields form))) "Exa sees the **query** only.\n")
+      (with-current-buffer buffer (opencode-form-queue form))
+      (opencode-test-in-place id
+        (cl-letf (((symbol-function 'completing-read)
+                   (lambda (prompt &rest _) (push prompt prompts) "Allow search via Exa")))
+          (opencode-respond-session id nil t)))
+      (should (equal (mapcar #'substring-no-properties prompts)
+                     (list (concat "Exa sees the **query** only.\n\n"
+                                   (opencode-test-session-title id)
+                                   " · Allow OpenCode to search the web for up-to-date information?: "))))
+      (should (eq (get-text-property 0 'face (car prompts)) 'default))
+      (should (equal (car (opencode-test-requests-to 'post "/form/frm_websearch/reply"))
+                     '((answer (choice . "Allow search via Exa"))))))))
+
 (ert-deftest opencode-test-live-matches-replay-everywhere ()
   "Every recorded scenario renders the same live as when replayed."
   (dolist (scenario '("read-tools" "permission" "question" "subagent" "interrupt"

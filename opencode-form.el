@@ -27,8 +27,10 @@
 ;; questions allowing several answers, a multiselect, with the options'
 ;; labels as values and custom answers allowed.  Its block stays expanded
 ;; with every option and its key while pending, and collapses to the
-;; answers once the call completes.  Other forms, such as MCP
-;; elicitations, are answered field by field in the minibuffer.
+;; answers once the call completes.  A question may carry a body, the
+;; Markdown context its answer needs, which shows before it, in the block
+;; and in the transient.  Other forms, such as MCP elicitations, are
+;; answered field by field in the minibuffer.
 ;;
 ;; Each queued form keeps its own progress, the current question and one
 ;; saved selection per question, so deferring or suspending never ties up
@@ -161,13 +163,24 @@ A question block, expanded while it waited, collapses."
     (when-let* ((entry (opencode--form-find :call-id (plist-get data :key))))
       (opencode--form-resolved (plist-get entry :id)))))
 
+(defun opencode-field-body (field)
+  "Return the Markdown body FIELD carries, trimmed, or nil when it has none.
+FIELD is a form's field, or a question of the question tool's input,
+which carries the same body: what the user needs to answer it, shown
+in full before it."
+  (let ((body (alist-get 'body field)))
+    (and (stringp body) (not (string-blank-p body)) (string-trim body))))
+
 (defun opencode-format-questions (questions &optional answers)
   "Return QUESTIONS, the question tool's input, with their options.
-ANSWERS, the chosen labels per question, marks each chosen option and
-shows typed answers in place of the option keys."
+Each question's body comes first, read as Markdown, as an answer is,
+its tables laid out as an answer's; the rest is verbatim.  ANSWERS, the
+chosen labels per question, marks each chosen option and shows typed
+answers in place of the option keys."
   (string-join
    (cl-loop for question in questions
             for index from 0
+            for body = (opencode-field-body question)
             for chosen = (and answers (nth index answers))
             for labels = (mapcar (lambda (option) (alist-get 'label option))
                                  (alist-get 'options question))
@@ -177,45 +190,48 @@ shows typed answers in place of the option keys."
                                     chosen)
             collect
             (concat
-             "❓ " (alist-get 'question question) "\n"
-             (string-join
-              (cl-loop for option in (alist-get 'options question)
-                       for key from 0
-                       for label = (alist-get 'label option)
-                       for description = (alist-get 'description option)
-                       for picked = (seq-some (lambda (answer) (string-equal-ignore-case answer label)) chosen)
-                       collect
-                       (concat
-                        (cond
-                         ((not answers) (format "  %s  %s" (opencode--option-key key) label))
-                         (picked (propertize (concat "  ✓  " label) 'font-lock-face 'success))
-                         (t (propertize (concat "     " label) 'font-lock-face 'shadow)))
-                        (when (and description (not (string-empty-p description))
-                                   (not (equal description label)))
-                          (propertize (concat "\n      " (string-replace "\n" "\n      " description))
-                                      'font-lock-face (if (and answers (not picked)) 'shadow 'default)))))
-              "\n")
-             (cond
-              ((not answers) "\n  !  Type your own answer")
-              (typed (mapconcat (lambda (answer)
-                                  (concat "\n" (propertize (concat "  ✎  " answer) 'font-lock-face 'success)))
-                                typed ""))
-              ((null chosen) (concat "\n" (propertize "  (unanswered)" 'font-lock-face 'shadow)))
-              (t ""))))
-   "\n\n"))
+             (when body
+               (concat (propertize body 'opencode-tables t) (opencode-fontify-as "\n\n" 'verbatim)))
+             (opencode-fontify-as
+              (concat
+               "❓ " (alist-get 'question question) "\n"
+               (string-join
+                (cl-loop for option in (alist-get 'options question)
+                         for key from 0
+                         for label = (alist-get 'label option)
+                         for description = (alist-get 'description option)
+                         for picked = (seq-some (lambda (answer) (string-equal-ignore-case answer label)) chosen)
+                         collect
+                         (concat
+                          (cond
+                           ((not answers) (format "  %s  %s" (opencode--option-key key) label))
+                           (picked (propertize (concat "  ✓  " label) 'font-lock-face 'success))
+                           (t (propertize (concat "     " label) 'font-lock-face 'shadow)))
+                          (when (and description (not (string-empty-p description))
+                                     (not (equal description label)))
+                            (propertize (concat "\n      " (string-replace "\n" "\n      " description))
+                                        'font-lock-face (if (and answers (not picked)) 'shadow 'default)))))
+                "\n")
+               (cond
+                ((not answers) "\n  !  Type your own answer")
+                (typed (mapconcat (lambda (answer)
+                                    (concat "\n" (propertize (concat "  ✎  " answer) 'font-lock-face 'success)))
+                                  typed ""))
+                ((null chosen) (concat "\n" (propertize "  (unanswered)" 'font-lock-face 'shadow)))
+                (t "")))
+              'verbatim)))
+   (opencode-fontify-as "\n\n" 'verbatim)))
 
 (defun opencode--question-block-content (data)
   "Return the expansion of question tool block DATA, or nil for other blocks."
   (when (and (eq (plist-get data :type) 'tool) (equal (plist-get data :tool) "question"))
-    (opencode-fontify-as
-     (opencode-format-questions
-      (alist-get 'questions (plist-get data :input))
-      (cond
-       ((eq (plist-get data :waiting-kind) 'question) nil)
-       ((plist-get data :answers))
-       ((plist-get data :error)
-        (make-list (length (alist-get 'questions (plist-get data :input))) nil))))
-     'verbatim)))
+    (opencode-format-questions
+     (alist-get 'questions (plist-get data :input))
+     (cond
+      ((eq (plist-get data :waiting-kind) 'question) nil)
+      ((plist-get data :answers))
+      ((plist-get data :error)
+       (make-list (length (alist-get 'questions (plist-get data :input))) nil))))))
 
 (add-hook 'opencode-block-content-functions #'opencode--question-block-content)
 (add-hook 'opencode-blocks-attach-functions #'opencode--form-attach)
@@ -295,6 +311,18 @@ otherwise, it is told the form was dismissed."
 
 ;;;; Question transient
 
+(defcustom opencode-question-body-height 0.4
+  "Most lines the body of a question takes in the question transient.
+An integer is a number of lines, a float a fraction of the frame's
+height.  A longer body is cut there, so that the options stay in view:
+the question's block in the transcript shows it whole, and the
+transient's keys scrolling the transcript reach it.  Answered in place,
+or with no window showing the session, the transient shows the body
+whole, as those keys then scroll its menu (see
+`opencode-respond-session')."
+  :type '(choice (integer :tag "Lines") (float :tag "Fraction of the frame's height"))
+  :group 'opencode)
+
 (defvar opencode-question--marked nil "Marked options of the shown question.")
 (defvar opencode-question--labels nil "Option labels of the shown question.")
 (defvar opencode-question--descriptions nil "Option descriptions of the shown question.")
@@ -339,16 +367,54 @@ otherwise, it is told the form was dismissed."
           (when (opencode--question-selection)
             (cons (copy-sequence opencode-question--marked) opencode-question--custom-text)))))
 
-(defun opencode--question-heading (field)
-  "Return the transient heading of question FIELD, with its position in a batch."
+(defun opencode--question-body-lines (field whole)
+  "Return the lines showing the body of question FIELD in its transient, or nil.
+A blank line ends them.  WHOLE shows all of the body; otherwise it
+shows in as many lines as `opencode-question-body-height' allows,
+counted as the menu's window wraps them, and when cut, a last line
+tells where the rest is."
+  (when-let* ((body (opencode-field-body field)))
+    (let* ((width (max 20 (1- (frame-width))))
+           (room (cond (whole most-positive-fixnum)
+                       ((floatp opencode-question-body-height)
+                        (max 2 (floor (* opencode-question-body-height (frame-height)))))
+                       (t (max 2 opencode-question-body-height))))
+           (lines (split-string body "\n")))
+      (cl-flet ((height (line) (max 1 (ceiling (string-width line) width))))
+        (if (<= (apply #'+ (mapcar #'height lines)) room)
+            (concat body "\n\n")
+          ;; The last line tells where the rest is.
+          (let ((left (1- room))
+                (shown nil))
+            (while (and lines (> left 0))
+              (let ((line (pop lines)))
+                (if (<= (height line) left)
+                    (progn (push line shown)
+                           (cl-decf left (height line)))
+                  (push (truncate-string-to-width line (* left width) nil nil "…") shown)
+                  (setq left 0))))
+            (concat (string-join (nreverse shown) "\n") "\n"
+                    (propertize "… the rest shows in the question's block in the transcript, which C-v and M-v scroll"
+                                'face 'shadow)
+                    "\n\n")))))))
+
+(defun opencode--question-heading (field &optional whole)
+  "Return the transient heading of question FIELD, with its position in a batch.
+The question's body, when it has one, comes before the question, whole
+when WHOLE (see `opencode--question-body-lines')."
   (let ((count (opencode--question-count))
-        (title (alist-get 'title field)))
+        (title (alist-get 'title field))
+        (question (alist-get 'description field))
+        (body (opencode--question-body-lines field whole)))
     (if (< count 2)
-        (alist-get 'description field)
+        (if body
+            ;; Transient gives its heading face only to a heading without faces.
+            (concat body (propertize question 'face 'transient-heading))
+          question)
       (concat (format "Question %d/%d" (1+ (opencode--question-index)) count)
               (when (and title (not (string-empty-p title))) (concat " · " title))
               (propertize "   M-p previous · M-n next" 'face 'shadow)
-              "\n" (alist-get 'description field)))))
+              "\n" body question))))
 
 (defun opencode--question-in-place-p ()
   "Return non-nil when the active form is answered in place."
@@ -357,13 +423,18 @@ otherwise, it is told the form was dismissed."
 
 (defun opencode--question-shown-heading ()
   "Return the transient heading of the active entry's current question.
-Answered in place, it names the session first."
-  (let ((entry (opencode--active-entry)))
-    (concat (when (opencode--question-in-place-p)
-              (with-current-buffer (plist-get opencode--active-form :buffer)
+Answered in place, it names the session first.  The question's body
+shows whole when no window shows the session's transcript, the
+question's block with it."
+  (let* ((entry (opencode--active-entry))
+         (buffer (plist-get opencode--active-form :buffer))
+         (in-place (opencode--question-in-place-p)))
+    (concat (when in-place
+              (with-current-buffer buffer
                 (opencode--request-session-heading)))
             (opencode--question-heading
-             (nth (plist-get entry :index) (opencode-form-fields (plist-get entry :form)))))))
+             (nth (plist-get entry :index) (opencode-form-fields (plist-get entry :form)))
+             (or in-place (not (and (buffer-live-p buffer) (get-buffer-window buffer))))))))
 
 (defun opencode--question-show ()
   "Show the active entry's current question in the transient.
@@ -547,6 +618,14 @@ a custom answer is typed, after the transient was left."
            ("M-n" "Next question" opencode-question-next))
          opencode-transient-scroll-suffixes))
 
+(defun opencode--question-menu-setup ()
+  "Wrap the lines of the question transient's menu at word boundaries.
+A question's body is prose, in lines often wider than the window."
+  (when (opencode-transient-displayed-p 'opencode-question-transient)
+    (setq-local word-wrap t)))
+
+(add-hook 'transient-setup-buffer-hook #'opencode--question-menu-setup)
+
 (defun opencode--question-on-exit ()
   "Keep an unanswered question and its selection pending after the transient exits.
 The hook runs on the exit of any transient, and when a suffix of
@@ -577,17 +656,21 @@ it does not count while the question transient is still shown."
 
 (defun opencode--read-field (field &optional session)
   "Read a value for FIELD of a form in the minibuffer, or nil to skip it.
-SESSION, when given, names the session asking first in the prompt."
+SESSION, when given, names the session asking first in the prompt.  The
+field's body, the context its answer needs, shows as written above the
+line of the prompt, where the field's description may show."
   (let-alist field
-    (let ((prompt (concat (and session (concat session " · ")) (or .title .description .key) ": ")))
+    (let* ((body (when-let* ((body (opencode-field-body field)))
+                   ;; Plain, not in the face of the prompt's line.
+                   (concat (propertize body 'face 'default) "\n\n")))
+           (label (concat (and session (concat session " · ")) (or .title .description .key)))
+           (prompt (concat body label ": ")))
       (pcase .type
         ("string" (if .options
                       (completing-read prompt (opencode--field-options field) nil (not .custom) nil nil .default)
                     (read-string prompt .default)))
         ((or "number" "integer") (read-number prompt .default))
-        ("boolean" (if (y-or-n-p (concat (and session (concat session " · "))
-                                         (or .title .description .key) "? "))
-                       t :false))
+        ("boolean" (if (y-or-n-p (concat body label "? ")) t :false))
         ("multiselect" (vconcat (completing-read-multiple prompt (opencode--field-options field))))
         ("external" (when (y-or-n-p (format "Open %s? " .url)) (browse-url .url)) nil)))))
 
