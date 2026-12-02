@@ -7,7 +7,7 @@
 ;;         Valentin Leon <valentin@leon.click>
 ;; Maintainer: Valentin Leon <valentin@leon.click>
 ;; Keywords: tools, llm, opencode
-;; Version: 2.1.0
+;; Version: 2.2.0
 ;; Package-Requires: ((emacs "31.1") (transient "0.7"))
 ;; URL: https://github.com/vleonbonnet/opencode.el
 

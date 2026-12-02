@@ -34,7 +34,8 @@
 ;; cursor; RET chooses the row of the cursor, which in a single-choice
 ;; question goes on to the next question, and SPC chooses without going
 ;; on; in a question of several answers both toggle.  TAB and S-TAB go
-;; from question to question, keeping the answers.  q puts the panel
+;; from question to question, keeping the answers.  q, or C-g, which
+;; the field where an answer is typed lets through, puts the panel
 ;; away, its answers kept, C-c C-c submits them and C-c C-k dismisses
 ;; the form.  On the row of one's own answer, the keys type it.
 ;;
@@ -779,7 +780,7 @@ CURRENT non-nil says the panel shows it."
                (mapconcat (lambda (hint) (concat (propertize (car hint) 'face 'help-key-binding) " " (cdr hint)))
                           (append hints
                                   (and (or tabs field) '(("C-c C-c" . "submit")))
-                                  '(("q" . "later") ("C-c C-k" . "dismiss")))
+                                  (list (cons (if field "C-g" "q") "later") '("C-c C-k" . "dismiss")))
                           "  "))))))
 
 ;;;;; Answering
@@ -1019,7 +1020,9 @@ again, saying what is wrong."
   "<left>" #'opencode-question-previous-question
   "C-c C-c" #'opencode-question-submit
   "C-c C-k" #'opencode-question-dismiss
-  "q" #'opencode-question-later)
+  "q" #'opencode-question-later
+  ;; It puts away a question whose cursor is in the field, where q types.
+  "C-g" #'opencode-question-later)
 
 (defun opencode-question--keep-field ()
   "Give the text of the panel's field the field's properties again.
@@ -1047,10 +1050,8 @@ Leaving the field keeps what was typed there."
                 ((not (eql row (opencode-question--get :cursor)))))
       (if (and (eql (opencode-question--get :cursor) (opencode-question--get :field-row))
                (opencode-question--commit-field))
-          (let ((point (point)))
-            (opencode-question--put :cursor row)
-            (opencode-question--render t)
-            (goto-char (min point (point-max))))
+          (progn (opencode-question--put :cursor row)
+                 (opencode-question--render t))
         (opencode-question--set-cursor row)))))
 
 (defun opencode-question--field-changed (beg end _length)

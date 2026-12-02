@@ -922,11 +922,30 @@ Opened directly, it is answered alike, and never said deferred."
         (should (equal (aref (plist-get (plist-get opencode--active-form :entry) :answers) 0)
                        (cons (vector nil nil nil) "pasted!q")))
         (should (string-search "  4. pasted!q ✓\n" (opencode-test-panel-text)))
-        ;; Put away, it shows again where it was.
-        (opencode-test-keys "q")
+        ;; Put away from the field, where q types, it shows again where it was.
+        (opencode-test-keys "4 C-g")
         (should-not (get-buffer opencode-question-buffer-name))
         (with-current-buffer buffer (opencode-respond))
         (should (string-search "  4. pasted!q ✓\n" (opencode-test-panel-text)))))))
+
+(ert-deftest opencode-test-question-entry-before-panel ()
+  "A form queued before the panel, its entry without questions, is answered in it all the same."
+  (opencode-test-with-server
+    (let* ((id (opencode-test-scenario "question"))
+           (buffer (opencode-test-open-empty id)))
+      (with-current-buffer buffer
+        (opencode-form-queue (opencode-test-five-questions id))
+        ;; As an earlier version queued it: its first question answered, the second shown.
+        (let ((entry (car opencode-pending-forms)))
+          (setcar opencode-pending-forms
+                  (list :id (plist-get entry :id) :form (plist-get entry :form) :call-id nil :index 1
+                        :answers (vector (cons (vector nil t nil) nil) nil nil nil nil) :submitted nil))))
+      (opencode-test-with-transients buffer
+        (with-current-buffer buffer (opencode-respond))
+        (should (string-prefix-p "❓ Question 1?" (opencode-test-panel-text)))
+        (opencode-test-keys "C-c C-c"))
+      (should (equal (car (opencode-test-requests-to 'post "/form/frm_five/reply"))
+                     '((answer (q0 . "v01"))))))))
 
 (ert-deftest opencode-test-question-panel-window ()
   "In a graphical frame, the panel shows below, selected and fitted, its lines drawn, and goes with its window."

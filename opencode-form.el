@@ -97,9 +97,19 @@ them (see `opencode-question-from-field'), :answers the state of each,
   "Return the option labels of FIELD."
   (mapcar (lambda (option) (alist-get 'label option)) (alist-get 'options field)))
 
+(defun opencode--entry-questions (entry)
+  "Return the questions of form ENTRY, as the question panel shows them.
+An entry queued before the panel, in a buffer open while opencode.el
+was updated, gets them now; its saved selections read the same."
+  (or (plist-get entry :questions)
+      (let ((questions (mapcar #'opencode-question-from-field
+                               (opencode-form-fields (plist-get entry :form)))))
+        (plist-put entry :questions questions)
+        questions)))
+
 (defun opencode--entry-answer (entry)
   "Return ENTRY's saved selections as the answer object the server expects."
-  (opencode-question-answer (plist-get entry :questions) (plist-get entry :answers)))
+  (opencode-question-answer (opencode--entry-questions entry) (plist-get entry :answers)))
 
 ;;;; Question blocks
 
@@ -279,7 +289,7 @@ current then."
                           (funcall function))
                       (message "The OpenCode session asking is no longer open"))))))
       (opencode-question-show
-       :questions (plist-get entry :questions) :state entry
+       :questions (opencode--entry-questions entry) :state entry
        :heading (opencode--form-heading entry)
        :submit (here (lambda () (opencode-form-send entry)))
        :dismiss (here (lambda () (opencode-form-send entry t)))
