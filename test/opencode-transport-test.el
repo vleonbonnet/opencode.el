@@ -133,16 +133,6 @@ which froze Emacs for seconds over the requests of a reconnection."
       (opencode-test-wait-for (lambda () ready))
       (should (>= answers 3)))))
 
-(defun opencode-test-import-route (&rest answers)
-  "Return a route answering the import status with ANSWERS in turn, the last one after."
-  (cons "/api/experimental/migration/v1"
-        (lambda (_) (cons 200 (if (cdr answers) (pop answers) (car answers))))))
-
-(defun opencode-test-import-requests ()
-  "Return how many import status requests the fake service received."
-  (seq-count (lambda (request) (equal (plist-get request :path) "/api/experimental/migration/v1"))
-             (opencode-test-service-requests opencode-test-service)))
-
 (ert-deftest opencode-test-service-waits-for-import ()
   "Requests wait while the service imports the earlier sessions, which look deleted until then."
   (opencode-test-with-service

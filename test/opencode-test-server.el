@@ -249,6 +249,16 @@ are a few at most."
                      (not (eq exchange opencode-events--stream)))))
             (process-list)))
 
+(defun opencode-test-import-route (&rest answers)
+  "Return a route answering the import status with ANSWERS in turn, the last one after."
+  (cons "/api/experimental/migration/v1"
+        (lambda (_) (cons 200 (if (cdr answers) (pop answers) (car answers))))))
+
+(defun opencode-test-import-requests ()
+  "Return how many import status requests the fake service received."
+  (seq-count (lambda (request) (equal (plist-get request :path) "/api/experimental/migration/v1"))
+             (opencode-test-service-requests opencode-test-service)))
+
 (defun opencode-test-restart-service (password)
   "Make the fake service a new process, registered with PASSWORD."
   (opencode-test-close-streams)
@@ -260,7 +270,8 @@ are a few at most."
   "Run BODY with HANDLER standing for the OpenCode CLI.
 HANDLER is called with the CLI's arguments and a function of an exit
 status and optional output that ends the stand-in, which counts as the
-running CLI process until then."
+running CLI process until then.  Its end is the local service's, as
+the CLI's sentinel tells it, whatever buffer is current."
   (declare (indent 1) (debug t))
   `(cl-letf (((symbol-function 'opencode-service--run-cli)
               (lambda (arguments on-exit)
@@ -271,7 +282,8 @@ running CLI process until then."
                              (delete-process process)
                              (when (eq opencode-service--starter process)
                                (setq opencode-service--starter nil))
-                             (funcall on-exit status (or output ""))))
+                             (opencode-with-service nil
+                               (funcall on-exit status (or output "")))))
                   process))))
      ,@body))
 

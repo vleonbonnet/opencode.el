@@ -501,5 +501,108 @@ Return the two buffers, local first."
           (should (timerp opencode-events--reconnect-timer))
           (should (opencode-with-service service (opencode-events-connected-p))))))))
 
+;;;; Answers coming while another service's buffer is current
+
+(defun opencode-test-remote-ready (service fake)
+  "Have SERVICE, FAKE serving it, ready, and return its connection.
+Its lookups and waiters are then kept apart from the local service's."
+  (setf (opencode-test-service-routes fake) (opencode-test-service-routes-for nil "core-agent"))
+  (opencode-with-service service
+    (opencode-request-sync 'get "/api/agent" :timeout 10)
+    (opencode-sv opencode-service-connection)))
+
+(defmacro opencode-test-in-buffer-of (service &rest body)
+  "Run BODY in a buffer standing for a session buffer of SERVICE."
+  (declare (indent 1) (debug t))
+  `(with-temp-buffer
+     (setq opencode--buffer-service ,service)
+     ,@body))
+
+(ert-deftest opencode-test-restart-in-remote-buffer ()
+  "A restart's import check settles the local service, its answers coming in a remote buffer.
+Emacs on Core follows its own service and Reaver's.  After a restart
+there, the local service never became ready: the answers of its import
+status settled the lookup and waiters of the service whose buffer was
+current, and the local service's waited for ever."
+  (opencode-test-with-remote (service fake)
+    (let ((remote (opencode-test-remote-ready service fake))
+          (opencode-service--import-interval 0.1)
+          (restarted nil)
+          (answered nil))
+      (setf (opencode-test-service-routes opencode-test-service)
+            (list (opencode-test-import-route
+                   '((status . "running") (progress (label . "Migrating sessions")))
+                   '((status . "completed")))
+                  (cons "/api/agent" (lambda (_) '(200 . ((data . [])))))))
+      (opencode-test-with-cli
+          (lambda (_arguments exit)
+            (opencode-test-restart-service "second-password")
+            (run-at-time 0.1 nil exit 0))
+        (opencode-test-in-buffer-of service
+          (opencode-service-restart (lambda (_) (setq restarted t)))
+          ;; A request of the local service waits for the restart.
+          (opencode-with-service nil
+            (opencode-request 'get "/api/agent" :buffer nil :then (lambda (_) (setq answered t))))
+          (opencode-test-wait-for (lambda () (and restarted answered)))))
+      ;; The second status asked from a timer, which ran for the local service too.
+      (should (= (opencode-test-import-requests) 2))
+      (should (equal (plist-get opencode-service-connection :password) "second-password"))
+      (should (equal opencode-service--import-checked (cons "svc_test" 4243)))
+      (should-not opencode-service--waiters)
+      (opencode-with-service service
+        (should (equal (opencode-sv opencode-service-connection) remote))
+        (should-not (opencode-sv opencode-service--import-checked))
+        (should-not (opencode-sv opencode-service--waiters))))))
+
+(ert-deftest opencode-test-local-lookup-in-remote-buffer ()
+  "A lookup of the local service settles it, its import answers coming in a remote buffer.
+A service without the import route, which answers 404, is ready; a
+service whose import status cannot be read fails the waiters."
+  (opencode-test-with-remote (service fake)
+    (let ((remote (opencode-test-remote-ready service fake))
+          (ready nil)
+          (failure nil))
+      (setf (opencode-test-service-routes opencode-test-service)
+            (list (cons "/api/agent" (lambda (_) '(200 . ((data . [])))))))
+      (opencode-test-in-buffer-of service
+        (opencode-with-service nil
+          (opencode-service-ensure (lambda (connection) (setq ready connection))))
+        (opencode-test-wait-for (lambda () ready)))
+      (should (equal ready opencode-service-connection))
+      (should (equal opencode-service--import-checked (cons "svc_test" 4242)))
+      (should-not opencode-service--waiters)
+      ;; A new process, whose import status the service fails to tell.
+      (setf (opencode-test-service-routes opencode-test-service)
+            (list (cons "/api/experimental/migration/v1" (lambda (_) '(500 . ((message . "boom")))))))
+      (opencode-test-restart-service "second-password")
+      (setq opencode-service-connection nil)
+      (opencode-test-in-buffer-of service
+        (opencode-with-service nil
+          (opencode-service-ensure (lambda (_) (ert-fail "Ready"))
+                                   (lambda (text) (setq failure text))))
+        (opencode-test-wait-for (lambda () failure)))
+      (should (string-match-p "import of earlier sessions (HTTP 500)" failure))
+      (should-not opencode-service-connection)
+      (should-not opencode-service--waiters)
+      (opencode-with-service service
+        (should (equal (opencode-sv opencode-service-connection) remote))
+        (should-not (opencode-sv opencode-service--import-checked))
+        (should-not (opencode-sv opencode-service--waiters))))))
+
+(ert-deftest opencode-test-search-unsupported-for-its-service ()
+  "A search its service is known to lack fails for that service, from a timer.
+As a search the service answers does: its callback runs for the
+service it was made for, whatever buffer it runs in."
+  (opencode-test-with-remote (service fake)
+    (opencode-test-remote-ready service fake)
+    (let ((opencode-search--unsupported '("svc_core"))
+          (outcome nil))
+      (with-temp-buffer
+        (opencode-with-service service
+          (opencode-search "walrus" :else (lambda (reason _)
+                                            (setq outcome (cons reason (opencode-current-service))))))
+        (opencode-test-wait-for (lambda () outcome)))
+      (should (equal outcome (cons 'unsupported service))))))
+
 (provide 'opencode-services-test)
 ;;; opencode-services-test.el ends here

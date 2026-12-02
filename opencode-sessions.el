@@ -210,8 +210,9 @@ ARGUMENTS are keywords:
   :limit    the most matches per page, at most 100; 20 by default.
   :cursor   the :next of an earlier page of the same search.
 
-THEN and ELSE run in the buffer current at the call when it still lives,
-at most one of them once, and neither once the search is cancelled.  Return a function that cancels the
+THEN and ELSE run for the service current at the call, in the buffer
+current then when it still lives, at most one of them once, and neither
+once the search is cancelled.  Return a function that cancels the
 search when called with no argument; it does nothing once the search
 settled."
   (opencode-search--request "/api/experimental/session/search" 'opencode-search--unsupported
@@ -247,6 +248,7 @@ the function making a plist of each match."
          (cancelled nil)
          (exchange nil)
          (service (plist-get (opencode-sv opencode-service-connection) :id))
+         (remote (opencode--remote-service))
          (query-alist
           `((q . ,query)
             ,@(when (plist-member arguments :archived)
@@ -274,7 +276,8 @@ the function making a plist of each match."
       (if (and service (member service (symbol-value unsupported)))
           ;; Known to lack the route: fail as it would, after returning.
           (run-at-time 0 nil (lambda ()
-                               (apply #'deliver (fail 'unsupported "this OpenCode service cannot search sessions"))))
+                               (opencode-with-service remote
+                                 (apply #'deliver (fail 'unsupported "this OpenCode service cannot search sessions")))))
         (setf exchange
               (opencode-request
                'get route :directory nil :buffer nil :query query-alist

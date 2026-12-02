@@ -202,9 +202,15 @@ may have moved since."
 
 (defun opencode-desktop-restore (_file name data)
   "Return the buffer NAME of desktop entry DATA, restoring it in the background.
-A buffer of the session already open is returned instead."
+A buffer of the session already open is returned instead.  The session
+is the local service's, whatever buffer is current."
   ;; Restored buffers need every module, not only this one.
   (require 'opencode)
+  (opencode-with-service nil
+    (opencode--desktop-restore-1 data name)))
+
+(defun opencode--desktop-restore-1 (data name)
+  "Return the buffer NAME of desktop entry DATA, as `opencode-desktop-restore'."
   (let ((id (plist-get data :session-id))
         (directory (plist-get data :directory)))
     (unless (and (eql (plist-get data :version) 1)

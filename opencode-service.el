@@ -274,13 +274,16 @@ SERVICE, nil for the local one, is the service whose waiters these are."
 
 (defun opencode-service--await-import-1 (lookup connection progress deadline)
   "Do the work of `opencode-service--await-import' for the current service.
-LOOKUP, CONNECTION, PROGRESS and DEADLINE are as there."
+LOOKUP, CONNECTION, PROGRESS and DEADLINE are as there.  The answer
+settles the current service's waiters, whatever buffer is current when
+it comes."
   (cond
    ((not (eql lookup (opencode-sv opencode-service--lookup))))
    ((equal (opencode-sv opencode-service--import-checked) (opencode-service--import-key connection))
     (opencode-service--finish lookup connection nil))
    (t
-    (let ((deadline (or deadline (+ (float-time) opencode-service-import-stall-timeout))))
+    (let ((deadline (or deadline (+ (float-time) opencode-service-import-stall-timeout)))
+          (service (opencode--remote-service)))
       (condition-case err
           (opencode-transport-request
            'get (concat (plist-get connection :url) "/api/experimental/migration/v1")
@@ -290,39 +293,41 @@ LOOKUP, CONNECTION, PROGRESS and DEADLINE are as there."
            :connect-timeout 2 :timeout 5
            :then
            (lambda (status)
-             (pcase (alist-get 'status status)
-               ("completed"
-                (when progress (message "OpenCode service: earlier sessions imported"))
-                (opencode-service--import-done lookup connection))
-               ("error"
-                (display-warning
-                 'opencode (format "The OpenCode service could not import the earlier sessions: %s"
-                                   (alist-get 'error status)))
-                (opencode-service--import-done lookup connection))
-               (_
-                (let ((current (opencode-service--import-progress status)))
-                  (unless (equal current progress)
-                    (message "OpenCode service: %s…" current)
-                    (setq deadline (+ (float-time) opencode-service-import-stall-timeout)))
-                  (if (> (float-time) deadline)
-                      (progn
-                        (display-warning
-                         'opencode
-                         (format "The OpenCode service's import of earlier sessions made no progress for %s s; sessions it has yet to import look deleted"
-                                 opencode-service-import-stall-timeout))
-                        (opencode-service--import-done lookup connection))
-                    (apply #'run-at-time opencode-service--import-interval nil
-                                 #'opencode-service--await-import
-                                 lookup connection current deadline
-                                 (opencode--timer-arguments)))))))
+             (opencode-with-service service
+               (pcase (alist-get 'status status)
+                 ("completed"
+                  (when progress (message "OpenCode service: earlier sessions imported"))
+                  (opencode-service--import-done lookup connection))
+                 ("error"
+                  (display-warning
+                   'opencode (format "The OpenCode service could not import the earlier sessions: %s"
+                                     (alist-get 'error status)))
+                  (opencode-service--import-done lookup connection))
+                 (_
+                  (let ((current (opencode-service--import-progress status)))
+                    (unless (equal current progress)
+                      (message "OpenCode service: %s…" current)
+                      (setq deadline (+ (float-time) opencode-service-import-stall-timeout)))
+                    (if (> (float-time) deadline)
+                        (progn
+                          (display-warning
+                           'opencode
+                           (format "The OpenCode service's import of earlier sessions made no progress for %s s; sessions it has yet to import look deleted"
+                                   opencode-service-import-stall-timeout))
+                          (opencode-service--import-done lookup connection))
+                      (apply #'run-at-time opencode-service--import-interval nil
+                             #'opencode-service--await-import
+                             lookup connection current deadline
+                             (opencode--timer-arguments))))))))
            :else
            (lambda (failure)
-             (if (eql 404 (opencode-transport-failure-status failure))
-                 ;; A service without the import route has nothing to import.
-                 (opencode-service--import-done lookup connection)
-               (opencode-service--finish
-                lookup nil (format "Cannot read the OpenCode service's import of earlier sessions (%s)"
-                                   (opencode-service--failure-text failure))))))
+             (opencode-with-service service
+               (if (eql 404 (opencode-transport-failure-status failure))
+                   ;; A service without the import route has nothing to import.
+                   (opencode-service--import-done lookup connection)
+                 (opencode-service--finish
+                  lookup nil (format "Cannot read the OpenCode service's import of earlier sessions (%s)"
+                                     (opencode-service--failure-text failure)))))))
         (error (opencode-service--finish
                 lookup nil (format "Cannot read the OpenCode service's import of earlier sessions (%s)"
                                    (error-message-string err)))))))))

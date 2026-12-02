@@ -162,6 +162,22 @@
       (should-not (buffer-live-p buffer))
       (should (eq (gethash id opencode-session-buffers) open)))))
 
+(ert-deftest opencode-test-desktop-restore-in-remote-buffer ()
+  "Restoring finds the local session's buffer, a remote service's buffer current.
+The desktop restores the local service's sessions only, whatever buffer
+it restores from."
+  (opencode-test-with-desktop
+    (let* ((id (opencode-test-scenario "text"))
+           (open (opencode-test-open id))
+           (remote (opencode-svc--make :name "elsewhere" :remote t)))
+      (unwind-protect
+          (with-temp-buffer
+            (setq opencode--buffer-service remote)
+            (should (eq (opencode-desktop-restore nil "*restored*" (opencode-test-desktop-entry id)) open))
+            (should-not (get-buffer "*restored*"))
+            (should-not opencode-test-service-callbacks))
+        (opencode--service-reset remote)))))
+
 (ert-deftest opencode-test-desktop-restored-windows-follow ()
   "Windows that showed a placeholder show the end of the restored session, its margins, and follow it."
   (opencode-test-with-desktop
