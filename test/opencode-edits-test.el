@@ -10,6 +10,7 @@
 ;;; Code:
 
 (require 'opencode-test-helpers)
+(require 'opencode-test-server)
 
 (defvar opencode-test-edits nil
   "Calls of the recording edit hook, newest first.")
@@ -58,16 +59,18 @@
 ;;;; Indentation rules of the project
 
 (defun opencode-test-file-text (file)
-  "Return the text of FILE."
+  "Return the text of FILE, carriage returns included."
   (with-temp-buffer
-    (insert-file-contents file)
+    (let ((coding-system-for-read 'utf-8-unix))
+      (insert-file-contents file))
     (buffer-string)))
 
 (defun opencode-test-write (file text)
   "Write TEXT to FILE, making its directory."
   (make-directory (file-name-directory file) t)
-  (with-temp-file file
-    (insert text)))
+  (let ((coding-system-for-write 'utf-8-unix))
+    (with-temp-file file
+      (insert text))))
 
 (defun opencode-test-indent-fixture (name)
   "Return the text of NAME in the fixtures of the indentation rules."
@@ -609,6 +612,303 @@ answer."
         (should-not opencode-test-edits)
         (should-not (find-buffer-visiting file))))
     (should-not opencode-test-asked)))
+
+;;;; Prettier
+
+(defvar opencode-test-prettier-directory nil
+  "The directory of `opencode-test-with-prettier', holding its packages and stubs.")
+
+(defun opencode-test-prettier-stub ()
+  "Return the stub Prettier of `opencode-test-with-prettier'."
+  (expand-file-name "stub/prettier" opencode-test-prettier-directory))
+
+(defun opencode-test-prettier-write-stubs ()
+  "Write the stub Prettier and the stub npx running it, which log their calls."
+  (let ((log (shell-quote-argument (expand-file-name "calls.log" opencode-test-prettier-directory)))
+        (npx (expand-file-name "bin/npx" opencode-test-prettier-directory)))
+    (opencode-test-write
+     (opencode-test-prettier-stub)
+     (concat "#!/bin/sh\n"
+             "export LC_ALL=C\n"
+             "echo \"prettier $*\" >> " log "\n"
+             "sleep \"${OPENCODE_TEST_PRETTIER_SLEEP:-0.02}\"\n"
+             "case \"$1\" in\n"
+             "  --find-config-path)\n"
+             "    if [ -e .prettierrc ]; then echo .prettierrc;"
+             " else echo '[error] Can not find configure file' >&2; exit 1; fi ;;\n"
+             "  --file-info)\n"
+             "    case \"$2\" in\n"
+             "      *ignored*) echo '{ \"ignored\": true, \"inferredParser\": null }' ;;\n"
+             "      *.el) echo '{ \"ignored\": false, \"inferredParser\": null }' ;;\n"
+             "      *) echo '{ \"ignored\": false, \"inferredParser\": \"babel\" }' ;;\n"
+             "    esac ;;\n"
+             "  *)\n"
+             "    if [ -n \"$OPENCODE_TEST_PRETTIER_HANG\" ]; then exec sleep 60; fi\n"
+             "    echo \"[warn] $1 is formatted\" >&2\n"
+             "    tr '[:lower:]' '[:upper:]' < \"$1\" | tr -d '\\r' ;;\n"
+             "esac\n"))
+    (opencode-test-write
+     npx (concat "#!/bin/sh\n"
+                 "echo \"npx $*\" >> " log "\n"
+                 "shift 2\n"
+                 "exec " (shell-quote-argument (opencode-test-prettier-stub)) " \"$@\"\n"))
+    (set-file-modes (opencode-test-prettier-stub) #o755)
+    (set-file-modes npx #o755)))
+
+(defun opencode-test-prettier-package (name &rest options)
+  "Make the Node package NAME for `opencode-test-with-prettier' and return its root.
+With `:config' in OPTIONS, it has a Prettier configuration; with
+`:prettier', the stub Prettier as its node_modules/.bin/prettier."
+  (let ((root (file-name-as-directory (expand-file-name name opencode-test-prettier-directory))))
+    (opencode-test-write (expand-file-name "package.json" root) "{}\n")
+    (when (memq :config options)
+      (opencode-test-write (expand-file-name ".prettierrc" root) "{}\n"))
+    (when (memq :prettier options)
+      (let ((binary (expand-file-name "node_modules/.bin/prettier" root)))
+        (make-directory (file-name-directory binary) t)
+        (copy-file (opencode-test-prettier-stub) binary)
+        (set-file-modes binary #o755)))
+    root))
+
+(defun opencode-test-prettier-calls ()
+  "Return the calls of the stub Prettier and npx, oldest first.
+File names are relative to the directory of `opencode-test-with-prettier'."
+  (let ((log (expand-file-name "calls.log" opencode-test-prettier-directory)))
+    (when (file-exists-p log)
+      (split-string (string-replace opencode-test-prettier-directory "" (opencode-test-file-text log))
+                    "\n" t))))
+
+(defun opencode-test-prettier-wait (&rest files)
+  "Wait until Prettier no longer formats FILES."
+  (opencode-test-wait-for (lambda () (not (opencode--prettier-formatting-p files)))))
+
+(defun opencode-test-prettier-wait-for-call (call &optional times)
+  "Wait until the stub Prettier was called as CALL, a line of its log, TIMES times.
+TIMES is 1 by default."
+  (opencode-test-wait-for (lambda () (>= (seq-count (lambda (line) (equal line call))
+                                                    (opencode-test-prettier-calls))
+                                         (or times 1)))))
+
+(defun opencode-test-prettier-cleanup ()
+  "Stop the Prettier jobs left, then delete the directory of `opencode-test-with-prettier'."
+  (let ((deadline (+ (float-time) 5)))
+    (while (and (opencode--prettier-formatting-p (hash-table-keys opencode--prettier-jobs))
+                (< (float-time) deadline))
+      (accept-process-output nil 0.05)))
+  (dolist (process (process-list))
+    (when (string-prefix-p "opencode-prettier" (process-name process))
+      (delete-process process)))
+  (dolist (buffer (buffer-list))
+    (when (and (buffer-file-name buffer)
+               (string-prefix-p opencode-test-prettier-directory (buffer-file-name buffer)))
+      (with-current-buffer buffer
+        (set-buffer-modified-p nil))
+      (kill-buffer buffer)))
+  (delete-directory opencode-test-prettier-directory t))
+
+(defmacro opencode-test-with-prettier (&rest body)
+  "Run BODY with a stub Prettier, in a directory for Node packages.
+`opencode-test-prettier-package' makes the packages.  The stub, which a
+package gets as node_modules/.bin/prettier and the stub npx on
+`exec-path' runs, logs each call, then sleeps 0.02 s, or
+OPENCODE_TEST_PRETTIER_SLEEP seconds.  It formats a file by upper-casing
+it and dropping its carriage returns, writes a warning on its error
+output, and never answers when OPENCODE_TEST_PRETTIER_HANG is set.  Its
+--file-info infers no parser for Lisp files, and ignores files whose
+name has ignored in it."
+  (declare (indent 0) (debug t))
+  `(progn
+     (skip-unless (and (not (memq system-type '(windows-nt ms-dos))) (executable-find "sh")))
+     (let* ((opencode-test-prettier-directory
+             (file-name-as-directory (file-truename (make-temp-file "opencode-prettier-" t))))
+            (exec-path (cons (expand-file-name "bin" opencode-test-prettier-directory) exec-path))
+            (opencode--prettier-projects (make-hash-table :test #'equal))
+            (opencode--prettier-config-waiters (make-hash-table :test #'equal))
+            (opencode--prettier-jobs (make-hash-table :test #'equal)))
+       (unwind-protect
+           (progn
+             (opencode-test-prettier-write-stubs)
+             ,@body)
+         (opencode-test-prettier-cleanup)))))
+
+(ert-deftest opencode-test-prettier-runs-in-background ()
+  "A live edit in a Prettier project returns long before Prettier ends.
+Each call of the stub Prettier takes 0.3 s, and a first edit makes
+three, yet the edit's event is handled in under 50 ms.  The package's
+own Prettier formats the file afterwards, its warnings kept out of the
+text."
+  (opencode-test-with-prettier
+    (with-environment-variables (("OPENCODE_TEST_PRETTIER_SLEEP" "0.3"))
+      (let ((file (expand-file-name "src/app.js" (opencode-test-prettier-package "app" :config :prettier))))
+        (opencode-test-write file "let x = 1\n")
+        (opencode-test-with-server
+          (let* ((id (opencode-test-scenario "edit-tools"))
+                 (buffer (opencode-test-open-empty id))
+                 (base `((sessionID . ,id) (assistantMessageID . "msg_prettier_a") (id . "call_prettier"))))
+            (opencode-test-turn id "started")
+            (opencode-test-dispatch
+             `(((type . "session.step.started") (data (sessionID . ,id) (assistantMessageID . "msg_prettier_a")))
+               ((type . "session.tool.input.started") (data ,@base (name . "write")))
+               ((type . "session.tool.called") (data ,@base (input (path . ,file) (content . "let x = 1\n"))))))
+            (let ((start (float-time)))
+              (opencode-test-dispatch
+               `(((type . "session.tool.success") (data ,@base (content ((type . "text") (text . "Wrote it.")))))))
+              (should (< (- (float-time) start) 0.05)))
+            (with-current-buffer buffer
+              (should (equal opencode--files-edited-this-turn (list file))))
+            (should (opencode--prettier-formatting-p (list file)))
+            (should (equal (opencode-test-file-text file) "let x = 1\n"))
+            (opencode-test-prettier-wait file)
+            (should (equal (opencode-test-file-text file) "LET X = 1\n"))
+            (should (equal (opencode-test-prettier-calls)
+                           '("prettier --find-config-path app/src/app.js"
+                             "prettier --file-info app/src/app.js"
+                             "prettier app/src/app.js")))
+            (should-not (find-buffer-visiting file))))))))
+
+(ert-deftest opencode-test-prettier-keeps-later-changes ()
+  "Prettier's output is dropped when the file or its buffer changed while it ran.
+An edit made in the buffer stays, unsaved, and the file as it was; a
+file written meanwhile keeps what was written.  Each call of the stub
+Prettier takes 0.3 s, so that the changes come while it runs."
+  (opencode-test-with-prettier
+    (with-environment-variables (("OPENCODE_TEST_PRETTIER_SLEEP" "0.3"))
+      (let ((file (expand-file-name "app.js" (opencode-test-prettier-package "app" :config :prettier))))
+        (opencode-test-write file "one\n")
+        (let ((buffer (find-file-noselect file)))
+          (opencode-format-edited-file file '((1 . 1)))
+          (opencode-test-prettier-wait-for-call "prettier app/app.js")
+          (with-current-buffer buffer
+            (goto-char (point-max))
+            (insert "mine\n"))
+          (opencode-test-prettier-wait file)
+          (with-current-buffer buffer
+            (should (equal (buffer-string) "one\nmine\n"))
+            (should (buffer-modified-p))
+            (set-buffer-modified-p nil))
+          (kill-buffer buffer))
+        (should (equal (opencode-test-file-text file) "one\n"))
+        (opencode-format-edited-file file '((1 . 1)))
+        (opencode-test-prettier-wait-for-call "prettier app/app.js" 2)
+        (opencode-test-write file "two\n")
+        (opencode-test-prettier-wait file)
+        (should (equal (opencode-test-file-text file) "two\n"))))))
+
+(ert-deftest opencode-test-prettier-runs-again-after-an-edit ()
+  "An edit made while Prettier formats its file has Prettier run again.
+The job asks --file-info once and formats the newer text.  Each call of
+the stub Prettier takes 0.3 s, so that the edit comes while it runs."
+  (opencode-test-with-prettier
+    (with-environment-variables (("OPENCODE_TEST_PRETTIER_SLEEP" "0.3"))
+      (let ((file (expand-file-name "app.js" (opencode-test-prettier-package "app" :config :prettier))))
+        (opencode-test-write file "one\n")
+        (opencode-format-edited-file file '((1 . 1)))
+        (opencode-test-prettier-wait-for-call "prettier app/app.js")
+        (opencode-test-write file "one\ntwo\n")
+        (opencode-format-edited-file file '((2 . 2)))
+        (opencode-test-prettier-wait file)
+        (should (equal (opencode-test-file-text file) "ONE\nTWO\n"))
+        (should (equal (opencode-test-prettier-calls)
+                       '("prettier --find-config-path app/app.js"
+                         "prettier --file-info app/app.js"
+                         "prettier app/app.js"
+                         "prettier app/app.js")))))))
+
+(ert-deftest opencode-test-prettier-fallbacks ()
+  "Emacs indents what Prettier does not format, and leaves what it ignores.
+A file Prettier has no parser for is indented, as is a file of a
+package without a Prettier configuration; a file Prettier ignores is
+left as the agent wrote it."
+  (opencode-test-with-prettier
+    (let* ((app (opencode-test-prettier-package "app" :config :prettier))
+           (plain (opencode-test-prettier-package "plain"))
+           (parserless (expand-file-name "notes.el" app))
+           (ignored (expand-file-name "ignored.el" app))
+           (unconfigured (expand-file-name "notes.el" plain))
+           (files (list parserless ignored unconfigured)))
+      (dolist (file files)
+        (opencode-test-write file "(when a\n(b))\n"))
+      (dolist (file files)
+        (opencode-format-edited-file file '((2 . 2))))
+      (apply #'opencode-test-prettier-wait files)
+      (should (equal (opencode-test-file-text parserless) "(when a\n  (b))\n"))
+      (should (equal (opencode-test-file-text ignored) "(when a\n(b))\n"))
+      (should (equal (opencode-test-file-text unconfigured) "(when a\n  (b))\n"))
+      ;; Without its own Prettier, the package without a configuration asked npx.
+      (should (equal (sort (opencode-test-prettier-calls) #'string<)
+                     '("npx --no-install prettier --find-config-path plain/notes.el"
+                       "prettier --file-info app/ignored.el"
+                       "prettier --file-info app/notes.el"
+                       "prettier --find-config-path app/notes.el"
+                       "prettier --find-config-path plain/notes.el"))))))
+
+(ert-deftest opencode-test-prettier-through-npx ()
+  "A package without its own Prettier runs npx --no-install prettier."
+  (opencode-test-with-prettier
+    (let ((file (expand-file-name "app.js" (opencode-test-prettier-package "app" :config))))
+      (opencode-test-write file "x\n")
+      (opencode-format-edited-file file nil)
+      (opencode-test-prettier-wait file)
+      (should (equal (opencode-test-file-text file) "X\n"))
+      (should (equal (seq-filter (lambda (call) (string-prefix-p "npx" call)) (opencode-test-prettier-calls))
+                     '("npx --no-install prettier --find-config-path app/app.js"
+                       "npx --no-install prettier --file-info app/app.js"
+                       "npx --no-install prettier app/app.js"))))))
+
+(ert-deftest opencode-test-prettier-keeps-encoding-and-line-ends ()
+  "Prettier's output is read as UTF-8, and the file keeps its line ends."
+  (opencode-test-with-prettier
+    (let ((file (expand-file-name "app.js" (opencode-test-prettier-package "app" :config :prettier))))
+      (opencode-test-write file "café\r\nbar\r\n")
+      (opencode-format-edited-file file nil)
+      (opencode-test-prettier-wait file)
+      (should (equal (opencode-test-file-text file) "CAFé\r\nBAR\r\n")))))
+
+(ert-deftest opencode-test-prettier-killed-after-timeout ()
+  "A Prettier that never answers is killed, and its file left alone."
+  (opencode-test-with-prettier
+    (let ((file (expand-file-name "app.js" (opencode-test-prettier-package "app" :config :prettier)))
+          (opencode--prettier-timeout 1)
+          (messages-start (with-current-buffer (messages-buffer) (point-max)))
+          process)
+      (opencode-test-write file "x\n")
+      (with-environment-variables (("OPENCODE_TEST_PRETTIER_HANG" "1"))
+        (opencode-format-edited-file file nil)
+        (opencode-test-prettier-wait-for-call "prettier app/app.js"))
+      (setq process (seq-find (lambda (process) (equal (process-name process) "opencode-prettier"))
+                              (process-list)))
+      (should process)
+      (opencode-test-prettier-wait file)
+      (should-not (process-live-p process))
+      (should-not (seq-find (lambda (process) (string-prefix-p "opencode-prettier" (process-name process)))
+                            (process-list)))
+      (should (equal (opencode-test-file-text file) "x\n"))
+      (should (string-match-p "Prettier failed on .*app\\.js: no answer after 1 seconds"
+                              (with-current-buffer (messages-buffer)
+                                (buffer-substring messages-start (point-max))))))))
+
+(ert-deftest opencode-test-prettier-turn-checks-wait ()
+  "The end-of-turn checks of a file wait until Prettier formatted it."
+  (opencode-test-with-prettier
+    (let* ((file (expand-file-name "app.js" (opencode-test-prettier-package "app" :config :prettier)))
+           (buffer (generate-new-buffer " *opencode-test-session*"))
+           (seen nil)
+           (opencode--finished-editing-current nil)
+           (opencode--finished-editing-queue nil)
+           (opencode-files-finished-editing-functions
+            (list (lambda (files) (push (opencode-test-file-text (car files)) seen)))))
+      (unwind-protect
+          (progn
+            (opencode-test-write file "x\n")
+            (opencode-format-edited-file file nil)
+            (with-current-buffer buffer
+              (setq opencode--files-edited-this-turn (list file))
+              (opencode--edits-turn-ended 'succeeded))
+            (should-not seen)
+            (opencode-test-wait-for (lambda () seen))
+            (should (equal seen '("X\n")))
+            (should-not opencode--finished-editing-current))
+        (kill-buffer buffer)))))
 
 (provide 'opencode-edits-test)
 ;;; opencode-edits-test.el ends here

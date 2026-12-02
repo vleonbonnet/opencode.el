@@ -27,12 +27,14 @@
 ;; line ranges the edit left, read from the diff the tool reports; a
 ;; write reports none and counts as the whole file.  This happens before
 ;; the agent's next step, so formatting lands before its later commands
-;; read the file.  By default, Lisp files with unbalanced parentheses are
-;; fixed with parinfer, Node projects with a local Prettier configuration
-;; have their files formatted by that Prettier, and other files are
-;; reindented by Emacs where the edit touched them: the top-level forms in
-;; Lisp, the regions given to `opencode-org-indent-function' in Org, the
-;; edited lines elsewhere.  Indentation-sensitive modes are left alone.
+;; read the file, except Prettier's, which runs in the background.  By
+;; default, Lisp files with unbalanced parentheses are fixed with
+;; parinfer, Node projects with a local Prettier configuration have
+;; their files formatted by that Prettier, in background processes that
+;; Emacs never waits for, and other files are reindented by Emacs where
+;; the edit touched them: the top-level forms in Lisp, the regions given
+;; to `opencode-org-indent-function' in Org, the edited lines elsewhere.
+;; Indentation-sensitive modes are left alone.
 ;; Emacs Lisp is reindented with the rules its project declares, such as
 ;; a macro's (declare (indent 1)), for the names this Emacs has no rule
 ;; for: the edited file and the other Emacs Lisp files of its project
@@ -44,11 +46,12 @@
 ;; at the end of the turn: what a command writes, a formatter's output
 ;; among others, is left as it wrote it.
 ;;
-;; When the turn ends, `opencode-files-finished-editing-functions' run
-;; with every file it edited, one after another; by default Flycheck
-;; checks them.  Their reports reach the agent as one synthetic message,
-;; which starts a turn to fix them.  An interrupted turn keeps its files
-;; for the end of the next one.
+;; When the turn ends, and Prettier has formatted its files,
+;; `opencode-files-finished-editing-functions' run with every file it
+;; edited, one after another; by default Flycheck checks them.  Their
+;; reports reach the agent as one synthetic message, which starts a turn
+;; to fix them.  An interrupted turn keeps its files for the end of the
+;; next one.
 ;;
 ;; The server writes files behind Emacs, and the file notification may
 ;; not have reached auto-revert yet, so `find-file-noselect' would ask
@@ -99,8 +102,10 @@ preserves them."
 
 (defcustom opencode-prettier t
   "When non-nil, edits in Node projects with a local Prettier configuration use it.
-The project's installed Prettier runs through npx with --no-install,
-honoring .prettierignore; other files are indented by Emacs."
+The package's own node_modules/.bin/prettier formats the file, else
+npx --no-install prettier, in background processes that Emacs never
+waits for.  Files Prettier ignores are left alone, those it has no
+parser for are indented by Emacs, as are the files of other projects."
   :type 'boolean
   :group 'opencode)
 
@@ -532,72 +537,321 @@ reindent the top-level forms the ranges overlap, and others the lines."
 
 ;;;; Prettier
 
+;; Prettier runs in background processes, never while Emacs waits: a
+;; synchronous npx took about half a second per call, three calls for
+;; a package's first edit.  Each edited file has a job, whose steps run
+;; one process at a time: the configuration lookup, once per package,
+;; then --file-info, then the formatting.  An edit made while its
+;; file's job runs joins the job, which runs once more.
+
 (defvar opencode--prettier-projects (make-hash-table :test #'equal)
-  "Node package roots mapped to t when their local Prettier has a configuration.")
+  "Node package roots mapped to t when their Prettier has a configuration, else nil.")
 
-(defun opencode--prettier-project-root (file)
-  "Return FILE's Node package root when its local Prettier has a configuration."
+(defvar opencode--prettier-config-waiters (make-hash-table :test #'equal)
+  "Node package roots whose Prettier configuration is being looked up.
+Each maps to the jobs waiting for the answer, newest first.")
+
+(defvar opencode--prettier-jobs (make-hash-table :test #'equal)
+  "Absolute names of the files being formatted, mapped to their jobs.")
+
+(defvar opencode--prettier-timeout 30
+  "Seconds after which a Prettier process is killed, its children with it.")
+
+(cl-defstruct (opencode--prettier-job (:constructor opencode--prettier-job-make)
+                                      (:copier nil))
+  "The formatting of an edited file in a Node package."
+  (file nil :documentation "The file's absolute name.")
+  (root nil :documentation "The root of its Node package.")
+  (service nil :documentation "The service whose session made the latest edit.")
+  (pending nil :documentation "Non-nil while edits wait to be formatted.")
+  (ranges nil :documentation "The line ranges of the edits waiting, `all' for the whole file.")
+  (action nil :documentation "`format', `indent' or `ignore', once --file-info answered.")
+  (busy nil :documentation "Non-nil while the job waits for a process."))
+
+(defun opencode--prettier-package-root (file)
+  "Return the root of FILE's Node package, or nil when FILE is in none."
   (when-let* ((root (locate-dominating-file file "package.json")))
-    (setq root (file-name-as-directory (file-truename root)))
-    (pcase (gethash root opencode--prettier-projects 'unknown)
-      ('unknown
-       (let ((found (and (executable-find "npx")
-                         (with-temp-buffer
-                           (let ((default-directory root))
-                             (and (zerop (process-file "npx" nil t nil "--no-install" "prettier"
-                                                       "--find-config-path" file))
-                                  (not (string-empty-p (string-trim (buffer-string))))))))))
-         (puthash root found opencode--prettier-projects)
-         (and found root)))
-      ('nil nil)
-      (_ root))))
+    (file-name-as-directory (file-truename root))))
 
-(defun opencode--prettier-file-action (file root)
-  "Return `format' when ROOT's Prettier formats FILE, `ignore' when it ignores it."
-  (with-temp-buffer
-    (let ((default-directory root))
-      (when (zerop (process-file "npx" nil t nil "--no-install" "prettier" "--file-info" file))
-        (let ((info (json-parse-string (buffer-string) :object-type 'plist
-                                       :false-object nil :null-object nil)))
-          (cond ((plist-get info :ignored) 'ignore)
-                ((plist-get info :inferredParser) 'format)))))))
+(defun opencode--prettier-command (root)
+  "Return the command running the Prettier of package ROOT, or nil when none can.
+That is the nearest node_modules/.bin/prettier at or above ROOT, else
+npx --no-install prettier."
+  (let* ((name (concat "node_modules/.bin/"
+                       (if (memq system-type '(windows-nt ms-dos)) "prettier.cmd" "prettier")))
+         (directory (locate-dominating-file
+                     root (lambda (directory)
+                            (file-executable-p (expand-file-name name directory))))))
+    (if directory
+        (list (expand-file-name name directory))
+      (when-let* ((npx (executable-find "npx")))
+        (list npx "--no-install" "prettier")))))
 
-(defun opencode--prettier-format-file (file root)
-  "Format FILE with ROOT's local Prettier."
-  (when-let* ((buffer (opencode-visit-edited-file file)))
+(defun opencode--prettier-call (root arguments callback)
+  "Run the Prettier of package ROOT with ARGUMENTS in a background process.
+Return the process, or nil when no Prettier can run.  Once the process
+ended, CALLBACK receives its exit status, nil when it was killed after
+`opencode--prettier-timeout' seconds, its output, a unibyte string, and
+its error output."
+  (when-let* ((command (opencode--prettier-command root)))
+    (let* ((default-directory root)
+           (output (generate-new-buffer " *opencode-prettier*" t))
+           (errors (make-pipe-process :name "opencode-prettier-errors" :noquery t :coding 'utf-8
+                                      :buffer (generate-new-buffer " *opencode-prettier-errors*" t)
+                                      :sentinel #'ignore))
+           (open 2)
+           (finished nil)
+           process timer)
+      (cl-labels ((finish (status)
+                    (unless finished
+                      (setq finished t)
+                      (when timer
+                        (cancel-timer timer))
+                      (let ((text (with-current-buffer output (buffer-string)))
+                            (error-text (with-current-buffer (process-buffer errors)
+                                          (string-trim (buffer-string)))))
+                        (when process
+                          (delete-process process))
+                        (delete-process errors)
+                        (kill-buffer (process-buffer errors))
+                        (kill-buffer output)
+                        (funcall callback status text error-text))))
+                  (closed (stream _event)
+                    ;; Its output is complete once both its pipes closed.
+                    (unless (process-live-p stream)
+                      (when (zerop (cl-decf open))
+                        (finish (and (eq (process-status process) 'exit)
+                                     (process-exit-status process)))))))
+        (set-process-sentinel errors #'closed)
+        (with-current-buffer output
+          (set-buffer-multibyte nil))
+        (condition-case err
+            (setq process (make-process :name "opencode-prettier" :buffer output :stderr errors
+                                        :command (append command arguments)
+                                        :connection-type 'pipe :coding 'binary :noquery t
+                                        :sentinel #'closed))
+          (error
+           (setq finished t)
+           (delete-process errors)
+           (kill-buffer (process-buffer errors))
+           (kill-buffer output)
+           (message "OpenCode could not run Prettier: %s" (error-message-string err))))
+        (when process
+          (process-send-eof process)
+          (setq timer (run-at-time opencode--prettier-timeout nil #'finish nil))
+          process)))))
+
+(defun opencode--prettier-file-state (file)
+  "Return the modification time, size and bytes of FILE, or nil when unreadable."
+  (when-let* ((attributes (file-attributes file)))
+    (condition-case nil
+        (list (file-attribute-modification-time attributes)
+              (file-attribute-size attributes)
+              (with-temp-buffer
+                (set-buffer-multibyte nil)
+                (insert-file-contents-literally file)
+                (buffer-string)))
+      (file-error nil))))
+
+(defun opencode--prettier-action (status output)
+  "Return what to do with a file, from Prettier's --file-info exit STATUS and OUTPUT.
+That is `format' when Prettier formats the file, `ignore' when it
+ignores it, and `indent' otherwise."
+  (let ((info (and (eql status 0)
+                   (ignore-errors
+                     (json-parse-string (decode-coding-string output 'utf-8)
+                                        :object-type 'plist :false-object nil :null-object nil)))))
+    (cond ((not (listp info)) 'indent)
+          ((plist-get info :ignored) 'ignore)
+          ((plist-get info :inferredParser) 'format)
+          (t 'indent))))
+
+(defun opencode--prettier-coding (coding)
+  "Return the coding system reading Prettier's output into a buffer saved with CODING.
+Prettier reads and writes UTF-8 only, so nil when CODING is another.
+The buffer keeps its line ends, as when Emacs indents it."
+  (pcase (coding-system-type coding)
+    ('utf-8 coding)
+    ('undecided (coding-system-change-text-conversion coding 'utf-8))))
+
+(defun opencode--prettier-apply (file before status output errors)
+  "Put OUTPUT, what Prettier made of FILE when it held BEFORE, in FILE.
+STATUS and ERRORS are the exit status and the error output of Prettier.
+BEFORE is the state of FILE `opencode--prettier-file-state' read before
+Prettier started; OUTPUT is dropped unless FILE still holds it, and
+unless the buffer of FILE has no unsaved edits."
+  (cond ((not (eql status 0))
+         (message "OpenCode: Prettier failed on %s: %s" (abbreviate-file-name file)
+                  (cond ((not status) (format "no answer after %s seconds" opencode--prettier-timeout))
+                        ((string-empty-p errors) (format "exit status %d" status))
+                        (t (car (split-string errors "\n"))))))
+        ((not (equal (opencode--prettier-file-state file) before)))
+        ((equal output (nth 2 before)))
+        (t
+         (when-let* ((buffer (opencode-visit-edited-file file)))
+           (unwind-protect
+               (with-current-buffer buffer
+                 (if-let* ((coding (opencode--prettier-coding buffer-file-coding-system)))
+                     (let ((formatted (decode-coding-string output coding)))
+                       (without-restriction
+                         (unless (string= formatted (buffer-substring-no-properties (point-min) (point-max)))
+                           (let ((inhibit-read-only t))
+                             (save-excursion
+                               (erase-buffer)
+                               (insert formatted)))
+                           (opencode-save-edited-file file))))
+                   (message "OpenCode left %s alone: Prettier reads only UTF-8, and it is %s"
+                            (abbreviate-file-name file) buffer-file-coding-system)))
+             (opencode-release-edited-file buffer))))))
+
+(defun opencode--prettier-take (job)
+  "Return the line ranges of the edits waiting in JOB, nil for the whole file.
+They no longer wait."
+  (let ((ranges (opencode--prettier-job-ranges job)))
+    (setf (opencode--prettier-job-ranges job) nil
+          (opencode--prettier-job-pending job) nil)
+    (unless (eq ranges 'all)
+      ranges)))
+
+(defun opencode--prettier-indent (job)
+  "Indent what the edits waiting in JOB touched, as in a file without Prettier."
+  (opencode-indent-edited-file (opencode--prettier-job-file job) (opencode--prettier-take job)))
+
+(defun opencode--prettier-find-config (job)
+  "Look up whether the Prettier of the package of JOB has a configuration.
+The jobs of a package wait for one lookup."
+  (let ((root (opencode--prettier-job-root job)))
+    (cond ((gethash root opencode--prettier-config-waiters)
+           (push job (gethash root opencode--prettier-config-waiters))
+           (setf (opencode--prettier-job-busy job) t))
+          ((opencode--prettier-call root (list "--find-config-path" (opencode--prettier-job-file job))
+                                    (lambda (status output _errors)
+                                      (opencode--prettier-config-found
+                                       root (and (eql status 0)
+                                                 (not (string-empty-p (string-trim output)))))))
+           (puthash root (list job) opencode--prettier-config-waiters)
+           (setf (opencode--prettier-job-busy job) t))
+          (t
+           (puthash root nil opencode--prettier-projects)))))
+
+(defun opencode--prettier-config-found (root found)
+  "Record whether the Prettier of package ROOT has a configuration, FOUND.
+Then resume the jobs waiting for the answer."
+  (puthash root found opencode--prettier-projects)
+  (let ((jobs (gethash root opencode--prettier-config-waiters)))
+    (remhash root opencode--prettier-config-waiters)
+    (dolist (job (reverse jobs))
+      (opencode--prettier-resume job #'ignore))))
+
+(defun opencode--prettier-file-info (job)
+  "Ask the Prettier of the package of JOB whether it formats the file of JOB."
+  (if (opencode--prettier-call (opencode--prettier-job-root job)
+                               (list "--file-info" (opencode--prettier-job-file job))
+                               (lambda (status output _errors)
+                                 (opencode--prettier-resume
+                                  job (lambda ()
+                                        (setf (opencode--prettier-job-action job)
+                                              (opencode--prettier-action status output))))))
+      (setf (opencode--prettier-job-busy job) t)
+    (setf (opencode--prettier-job-action job) 'indent)))
+
+(defun opencode--prettier-format (job)
+  "Format the file of JOB with the Prettier of its package.
+Prettier reads the file itself: sending a buffer through a pipe would
+hold Emacs until Prettier read all but the pipe's last 64 KB."
+  (let* ((file (opencode--prettier-job-file job))
+         (ranges (opencode--prettier-take job))
+         (before (opencode--prettier-file-state file)))
+    (cond ((not before))
+          ((opencode--prettier-call (opencode--prettier-job-root job) (list file)
+                                    (lambda (status output errors)
+                                      (opencode--prettier-resume job #'opencode--prettier-apply
+                                                                 file before status output errors)))
+           (setf (opencode--prettier-job-busy job) t))
+          (t
+           (opencode-indent-edited-file file ranges)))))
+
+(defun opencode--prettier-step (job)
+  "Take the next step of JOB, which has edits waiting and no process running."
+  (pcase (gethash (opencode--prettier-job-root job) opencode--prettier-projects 'unknown)
+    ('unknown (opencode--prettier-find-config job))
+    ('nil (opencode--prettier-indent job))
+    (_ (pcase (opencode--prettier-job-action job)
+         ('nil (opencode--prettier-file-info job))
+         ('format (opencode--prettier-format job))
+         ('ignore (opencode--prettier-take job))
+         (_ (opencode--prettier-indent job))))))
+
+(defun opencode--prettier-end (job)
+  "Forget JOB, then start the end-of-turn checks that waited for it."
+  (let ((file (opencode--prettier-job-file job)))
+    (when (eq (gethash file opencode--prettier-jobs) job)
+      (remhash file opencode--prettier-jobs)
+      (opencode--finished-editing-start))))
+
+(defun opencode--prettier-advance (job)
+  "Take the steps of JOB until it waits for a process or has nothing left to do.
+A job with nothing left to do, or whose step failed, ends."
+  (let ((stepped nil))
     (unwind-protect
-        (with-current-buffer buffer
-          (let* ((input (save-restriction
-                          (widen)
-                          (buffer-substring-no-properties (point-min) (point-max))))
-                 (formatted
-                  (with-temp-buffer
-                    (insert input)
-                    (let ((default-directory root))
-                      (unless (zerop (call-process-region (point-min) (point-max) "npx" t t nil
-                                                          "--no-install" "prettier"
-                                                          "--stdin-filepath" file))
-                        (error "Prettier failed for %s: %s" file (string-trim (buffer-string)))))
-                    (buffer-string))))
-            (unless (string= input formatted)
-              (let ((inhibit-read-only t))
-                (save-excursion
-                  (save-restriction
-                    (widen)
-                    (erase-buffer)
-                    (insert formatted))))
-              (opencode-save-edited-file file))))
-      (opencode-release-edited-file buffer))))
+        (progn
+          (while (and (opencode--prettier-job-pending job) (not (opencode--prettier-job-busy job)))
+            (opencode--prettier-step job))
+          (setq stepped t))
+      (unless (and stepped (opencode--prettier-job-busy job))
+        (opencode--prettier-end job)))))
+
+(defun opencode--prettier-resume (job function &rest arguments)
+  "Continue JOB once the process it waited for ended.
+Call FUNCTION with ARGUMENTS, then take the next steps of JOB.  This
+runs from process sentinels and timers, for the service of JOB."
+  (opencode-with-service (opencode--prettier-job-service job)
+    (opencode-without-asking
+      (with-demoted-errors "OpenCode: formatting an edited file failed: %S"
+        (setf (opencode--prettier-job-busy job) nil)
+        (condition-case err
+            (apply function arguments)
+          (error
+           (opencode--prettier-end job)
+           (signal (car err) (cdr err))))
+        (opencode--prettier-advance job)))))
+
+(defun opencode--prettier-enqueue (file root ranges)
+  "Have the Prettier of package ROOT format FILE after an edit of line RANGES.
+An edit made while the job of FILE runs joins it: the job takes its
+next steps once its process ended."
+  (let ((job (gethash file opencode--prettier-jobs))
+        (new nil))
+    (unless job
+      (setq job (opencode--prettier-job-make :file file :root root)
+            new t)
+      (puthash file job opencode--prettier-jobs))
+    (setf (opencode--prettier-job-service job) (opencode-current-service)
+          (opencode--prettier-job-ranges job) (if (or (null ranges)
+                                                      (eq (opencode--prettier-job-ranges job) 'all))
+                                                  'all
+                                                (append (opencode--prettier-job-ranges job) ranges))
+          (opencode--prettier-job-pending job) t)
+    (when new
+      (opencode--prettier-advance job))))
+
+(defun opencode--prettier-formatting-p (files)
+  "Return non-nil when Prettier formats one of FILES."
+  (seq-some (lambda (file) (gethash (expand-file-name file) opencode--prettier-jobs)) files))
 
 (defun opencode-format-edited-file (file ranges)
-  "Format FILE after an edit of line RANGES: with Prettier, else by indenting."
+  "Format FILE after an edit of line RANGES: with Prettier, else by indenting.
+In a Node package whose Prettier has a configuration, Prettier formats
+FILE in the background, Emacs indents it when Prettier has no parser for
+it, and it is left alone when Prettier ignores it.  Elsewhere, Emacs
+indents it."
   (when (file-exists-p file)
-    (let* ((root (and opencode-prettier (opencode--prettier-project-root file)))
-           (action (and root (opencode--prettier-file-action file root))))
-      (pcase action
-        ('format (opencode--prettier-format-file file root))
-        ('ignore nil)
-        (_ (opencode-indent-edited-file file ranges))))))
+    (setq file (expand-file-name file))
+    (if-let* ((root (and opencode-prettier
+                         (not (file-remote-p file))
+                         (opencode--prettier-package-root file))))
+        (opencode--prettier-enqueue file root ranges)
+      (opencode-indent-edited-file file ranges))))
 
 ;;;; Recording edits
 
@@ -666,8 +920,12 @@ wrote, a formatter's output among others, is not reformatted."
     (opencode--finished-editing-next)))
 
 (defun opencode--finished-editing-start ()
-  "Start the next queued finished-editing run unless one is in progress."
-  (when (and (null opencode--finished-editing-current) opencode--finished-editing-queue)
+  "Start the next queued finished-editing run unless one is in progress.
+A run waits while Prettier formats one of its files, so that its checks
+read the formatted text."
+  (when (and (null opencode--finished-editing-current) opencode--finished-editing-queue
+             (not (opencode--prettier-formatting-p
+                   (plist-get (car opencode--finished-editing-queue) :files))))
     (setq opencode--finished-editing-current (pop opencode--finished-editing-queue))
     (opencode--finished-editing-next)))
 
