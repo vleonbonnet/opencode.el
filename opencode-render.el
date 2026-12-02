@@ -992,6 +992,54 @@ The rest are deleted from a timer, a slice at a time."
               (opencode-drop-finished-parsers-later
                (apply #'min (mapcar #'overlay-start doomed)) end))))))))
 
+;; On a change of text, treesit.el's `treesit--pre-redisplay' updates
+;; the ranges of the embedded parsers over every region the primary
+;; parser reparsed, which creates and parses the parser of every inline
+;; region and code block there, shown or not, from redisplay.  Rewriting
+;; a transcript of 365 KB held Emacs for 6 to 11 s there.  Fontification
+;; updates the ranges of each region it fontifies already, so Markdown
+;; buffers only mark the reparsed regions for it.
+
+(defun opencode--treesit-pre-redisplay (&rest _)
+  "Mark the regions the primary parser reparsed for fontification.
+Do what `treesit--pre-redisplay' does but update no parser's ranges:
+`treesit-font-lock-fontify-region' updates those of each region it
+fontifies.  The tick it records makes the calls of
+`treesit--pre-redisplay' that remain, as in `treesit-outline-search',
+do nothing."
+  (unless (eq treesit--pre-redisplay-tick (buffer-chars-modified-tick))
+    (when treesit-primary-parser
+      (dolist (range (treesit-parser-changed-regions treesit-primary-parser))
+        (with-silent-modifications
+          (put-text-property (car range) (cdr range) 'fontified nil))
+        (setq treesit--syntax-propertize-start
+              (min (car range) (or treesit--syntax-propertize-start (car range))))))
+    (setq treesit--pre-redisplay-tick (buffer-chars-modified-tick))))
+
+(defun opencode--treesit-pre-syntax-ppss (start end)
+  "Extend the region from START to END to propertize, as `treesit--pre-syntax-ppss'.
+Marking the reparsed regions first, without updating ranges."
+  (opencode--treesit-pre-redisplay)
+  (treesit--pre-syntax-ppss start end))
+
+(defun opencode--treesit-outline-search (&rest arguments)
+  "Call `treesit-outline-search' with ARGUMENTS, updating no ranges first."
+  (opencode--treesit-pre-redisplay)
+  (apply #'treesit-outline-search arguments))
+
+(defun opencode--lazy-treesit-ranges ()
+  "Have this buffer's text changes leave tree-sitter ranges to fontification.
+Replace what `treesit-major-mode-setup' installs to call
+`treesit--pre-redisplay' with `opencode--treesit-pre-redisplay'."
+  (when (memq #'treesit--pre-redisplay pre-redisplay-functions)
+    (remove-hook 'pre-redisplay-functions #'treesit--pre-redisplay t)
+    (add-hook 'pre-redisplay-functions #'opencode--treesit-pre-redisplay 0 t))
+  (when (memq #'treesit--pre-syntax-ppss syntax-propertize-extend-region-functions)
+    (remove-hook 'syntax-propertize-extend-region-functions #'treesit--pre-syntax-ppss t)
+    (add-hook 'syntax-propertize-extend-region-functions #'opencode--treesit-pre-syntax-ppss 0 t))
+  (when (eq outline-search-function #'treesit-outline-search)
+    (setq-local outline-search-function #'opencode--treesit-outline-search)))
+
 ;;;; Fontification
 
 (defun opencode--fontify-code-block (mode beg end)
@@ -1085,6 +1133,7 @@ and text marked with `opencode-fontify-as' keeps the look it asks for."
               markdown-ts-enable-code-block-context-mode nil
               markdown-ts-enable-table-mode nil)
   (markdown-ts-mode--initialize)
+  (opencode--lazy-treesit-ranges)
   (opencode--check-parsers)
   (setq-local font-lock-defaults
               '(nil nil nil nil
@@ -1101,6 +1150,14 @@ and text marked with `opencode-fontify-as' keeps the look it asks for."
   ;; The settings are shared between markdown buffers, so copy them first.
   (setq-local treesit-font-lock-settings (mapcar #'copy-sequence treesit-font-lock-settings))
   (treesit-font-lock-recompute-features nil '(error)))
+
+;; Loaded over an earlier version, this one spares the Markdown buffers
+;; that version set up the ranges updated at redisplay.
+(dolist (buffer (buffer-list))
+  (when (eq (buffer-local-value 'font-lock-fontify-syntactically-function buffer)
+            #'opencode-fontify-markdown)
+    (with-current-buffer buffer
+      (opencode--lazy-treesit-ranges))))
 
 (defun opencode-markdown-string (text)
   "Return Markdown TEXT as session buffers show it, as a string.

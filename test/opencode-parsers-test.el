@@ -278,6 +278,88 @@ there were."
         (opencode-test-run-timers)
         (should (= (opencode-test-check-parsers) count))))))
 
+(defmacro opencode-test-counting-range-updates (&rest body)
+  "Run BODY, then return the regions `treesit-update-ranges' was called on."
+  (declare (indent 0) (debug t))
+  `(let ((updates nil)
+         (update (symbol-function 'treesit-update-ranges)))
+     (cl-letf (((symbol-function 'treesit-update-ranges)
+                (lambda (&optional beg end)
+                  (push (cons beg end) updates)
+                  (funcall update beg end))))
+       ,@body)
+     updates))
+
+(defun opencode-test-face-in (text face)
+  "Return non-nil when FACE is among the faces of the first character of TEXT."
+  (save-excursion
+    (goto-char (point-min))
+    (search-forward text)
+    (memq face (ensure-list (get-text-property (match-beginning 0) 'face)))))
+
+(ert-deftest opencode-test-parsers-left-to-fontification ()
+  "A transcript written anew updates no tree-sitter ranges before redisplay.
+Redisplay updates them where it fontifies, whose code blocks and inline
+markup get their faces, their parsers deleted since."
+  (opencode-test-with-held-timers
+    (opencode-test-with-parsed-session
+        (append (opencode-test-long-transcript 20)
+                `(((id . "msg_code_u") (type . "user") (text . "Show code") (time (created . 30)))
+                  ((id . "msg_code_a") (type . "assistant") (time (created . 30) (completed . 30))
+                   (content ((type . "text")
+                             (text . "Here is **bold** code:\n\n```python\ndef answer():\n    return 42\n```\n\nDone."))))
+                  ((id . "msg_code_i") (type . "idle") (outcome . "succeeded") (time (created . 30)))))
+      (should-not (memq #'treesit--pre-redisplay pre-redisplay-functions))
+      (should-not (memq #'treesit--pre-syntax-ppss syntax-propertize-extend-region-functions))
+      (should (opencode-test-face-in "answer" 'font-lock-function-name-face))
+      (opencode-test-run-timers)
+      (should (= (opencode-test-finished-parsers) 0))
+      (opencode-session-reload)
+      (opencode-test-run-timers)
+      (set-window-buffer (selected-window) (current-buffer))
+      (should-not (opencode-test-counting-range-updates
+                    (funcall outline-search-function nil nil nil t)
+                    (run-hook-with-args 'pre-redisplay-functions (selected-window))))
+      (let* ((start (opencode-test-find "Here is"))
+             (end (save-excursion (goto-char start) (search-forward "```\n\nDone.")))
+             (updates (opencode-test-counting-range-updates
+                        (font-lock-fontify-region start end))))
+        ;; Font-lock extends the region to whole lines.
+        (should (length= updates 1))
+        (should (<= (save-excursion (goto-char start) (line-beginning-position)) (caar updates)))
+        (should (<= (cdar updates) (save-excursion (goto-char end) (line-beginning-position 2)))))
+      (should (opencode-test-face-in "bold" 'markdown-ts-bold))
+      (should (opencode-test-face-in "def" 'font-lock-keyword-face))
+      (should (opencode-test-face-in "answer" 'font-lock-function-name-face))
+      (opencode-test-check-parsers t))))
+
+(ert-deftest opencode-test-parsers-reparsed-regions-marked ()
+  "A change reparsing more than its text marks all of it for fontification.
+Opening a code block makes the rest of the text code, closing it makes
+it Markdown again, and neither updates ranges before fontification."
+  (with-temp-buffer
+    (opencode-markdown-setup)
+    (dotimes (n 50)
+      (insert (format "Paragraph *%d* with `code`.\n\n" n)))
+    (insert "```python\ndef answer():\n    return 42\n```\n")
+    (font-lock-mode 1)
+    (font-lock-ensure)
+    (should (opencode-test-face-in "49" 'markdown-ts-emphasis))
+    (goto-char (point-min))
+    (insert "```\n")
+    (should-not (opencode-test-counting-range-updates
+                  (run-hook-with-args 'pre-redisplay-functions nil)))
+    (should-not (get-text-property (opencode-test-find "49") 'fontified))
+    (should (= treesit--syntax-propertize-start (point-min)))
+    (font-lock-ensure)
+    (should-not (opencode-test-face-in "49" 'markdown-ts-emphasis))
+    (delete-region (point-min) (+ (point-min) 4))
+    (should-not (opencode-test-counting-range-updates
+                  (run-hook-with-args 'pre-redisplay-functions nil)))
+    (font-lock-ensure)
+    (should (opencode-test-face-in "49" 'markdown-ts-emphasis))
+    (should (opencode-test-face-in "def" 'font-lock-keyword-face))))
+
 (ert-deftest opencode-test-parsers-dropped-on-screen ()
   "Redisplay fontifies what windows show, and the parsers of finished text then go.
 The text keeps its faces and its layout, scrolled to or fontified anew."
