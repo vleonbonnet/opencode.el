@@ -33,6 +33,11 @@
 ;; reindented by Emacs where the edit touched them: the top-level forms in
 ;; Lisp, the regions given to `opencode-org-indent-function' in Org, the
 ;; edited lines elsewhere.  Indentation-sensitive modes are left alone.
+;; Emacs Lisp is reindented with the rules its project declares, such as
+;; a macro's (declare (indent 1)), for the names this Emacs has no rule
+;; for: the edited file and the other Emacs Lisp files of its project
+;; are read, never loaded, and their rules apply through
+;; `lisp-indent-local-overrides' only while the buffer is reindented.
 ;; Transcripts loaded from the server never run these hooks, so a reloaded
 ;; or forked session does not reformat files edited long ago.  The files
 ;; a shell command changed, as the service reports them, are only checked
@@ -96,6 +101,15 @@ preserves them."
   "When non-nil, edits in Node projects with a local Prettier configuration use it.
 The project's installed Prettier runs through npx with --no-install,
 honoring .prettierignore; other files are indented by Emacs."
+  :type 'boolean
+  :group 'opencode)
+
+(defcustom opencode-indent-project-rules t
+  "When non-nil, edited Emacs Lisp is reindented with its project's rules.
+The rules are the indentation the project's Emacs Lisp files declare,
+such as a macro's (declare (indent 1)).  They apply to the names this
+Emacs knows no rule for, such as the macros of a project it has not
+loaded.  The files are read, never loaded or evaluated."
   :type 'boolean
   :group 'opencode)
 
@@ -231,6 +245,227 @@ overwritten: the buffer is reread instead."
                (opencode-save-edited-file file))))
         (opencode-release-edited-file buffer)))))
 
+;;;; Indentation rules of the project
+
+(defconst opencode--indent-definers
+  '("defmacro" "cl-defmacro" "defun" "cl-defun" "defsubst" "cl-defsubst"
+    "define-inline" "cl-defgeneric" "iter-defun" "cl-iter-defun")
+  "Names of the definitions whose `declare' form can give an indentation rule.")
+
+(defconst opencode--indent-declaration-regexp
+  "(declare\\_>\\|\\_<lisp-indent-function\\_>"
+  "Regexp matching text inside a form that can declare an indentation rule.")
+
+(defvar opencode--indent-file-rules (make-hash-table :test #'equal)
+  "Emacs Lisp files mapped to (STAMP . RULES).
+RULES, an alist of (NAME . RULE), are the indentation rules the file
+declared when its modification time and size were STAMP.")
+
+(defvar opencode--indent-projects (make-hash-table :test #'equal)
+  "Project roots mapped to (STAMPS . RULES).
+RULES, a hash table of names and rules, merge the rules of the
+project's Emacs Lisp files when their names and stamps were STAMPS.")
+
+(defun opencode--indent-name (object)
+  "Return the name of OBJECT when it is a symbol other than nil, else nil."
+  (and object (symbolp object) (symbol-name object)))
+
+(defun opencode--indent-unquote (form)
+  "Return what FORM quotes when it is (quote X) or (function X), else nil."
+  (and (consp form)
+       (member (opencode--indent-name (car form)) '("quote" "function"))
+       (consp (cdr form))
+       (null (cddr form))
+       (cadr form)))
+
+(defun opencode--indent-rule (value)
+  "Return the indentation rule VALUE, read from a declaration, gives, or nil.
+A rule is a number, `defun', or the name of a function, a string."
+  (cond ((integerp value) value)
+        ((not (opencode--indent-name value)) nil)
+        ((member (symbol-name value) '("" "nil")) nil)
+        ((equal (symbol-name value) "defun") 'defun)
+        (t (symbol-name value))))
+
+(defun opencode--indent-form-rule (form)
+  "Return (NAME . RULE) for the indentation rule FORM declares, or nil.
+FORM is a definition with a `declare' form, or a `put' or `function-put'
+of the property named by symbol `lisp-indent-function'.  It was read
+with a symbol table of its own, so its symbols are compared by name."
+  (when (proper-list-p form)
+    (let ((head (opencode--indent-name (car form)))
+          (name nil)
+          (rule nil))
+      (cond
+       ((member head opencode--indent-definers)
+        (setq name (opencode--indent-name (nth 1 form)))
+        (dolist (declare (take 3 (nthcdr 3 form)))
+          (when (and (proper-list-p declare)
+                     (equal (opencode--indent-name (car declare)) "declare"))
+            (dolist (spec (cdr declare))
+              (when (and (proper-list-p spec)
+                         (length= spec 2)
+                         (equal (opencode--indent-name (car spec)) "indent"))
+                (setq rule (opencode--indent-rule (or (opencode--indent-unquote (cadr spec))
+                                                      (cadr spec)))))))))
+       ((and (member head '("put" "function-put"))
+             (length= form 4)
+             (equal (opencode--indent-name (opencode--indent-unquote (nth 2 form)))
+                    "lisp-indent-function"))
+        (setq name (opencode--indent-name (opencode--indent-unquote (nth 1 form)))
+              rule (let ((value (nth 3 form)))
+                     (if (integerp value)
+                         value
+                       (opencode--indent-rule (opencode--indent-unquote value)))))))
+      (and name rule
+           (not (member name '("" "nil" "t")))
+           (cons name rule)))))
+
+(defun opencode--indent-scan ()
+  "Return the indentation rules the current Emacs Lisp buffer declares.
+The value is an alist of (NAME . RULE), each name once, with the rule
+of its last declaration.  The forms are read with a symbol table of
+their own and never evaluated, so reading them interns nothing.  The
+buffer's symbol shorthands apply."
+  (save-excursion
+    (without-restriction
+      (goto-char (point-min))
+      (let ((read-symbol-shorthands
+             (and (search-forward "read-symbol-shorthands" nil t)
+                  (ignore-error user-error (hack-read-symbol-shorthands))))
+            (symbols (obarray-make))
+            (rules nil))
+        (goto-char (point-min))
+        (while (re-search-forward opencode--indent-declaration-regexp nil t)
+          (let* ((state (save-excursion (syntax-ppss (match-beginning 0))))
+                 (start (nth 1 state)))
+            (when (and start (not (nth 8 state)))
+              (when-let* ((form (save-excursion
+                                  (goto-char start)
+                                  ;; A form that does not read declares nothing.
+                                  (condition-case nil
+                                      (let ((obarray symbols))
+                                        (read (current-buffer)))
+                                    (error nil))))
+                          (rule (opencode--indent-form-rule form)))
+                (setf (alist-get (car rule) rules nil nil #'equal) (cdr rule))))))
+        (nreverse rules)))))
+
+(defun opencode--indent-file-stamp (file)
+  "Return the modification time and size of FILE, or nil unless it is a regular file."
+  (let ((attributes (file-attributes file)))
+    (when (stringp (file-attribute-type attributes))
+      (setq attributes (file-attributes (file-chase-links file))))
+    (and attributes
+         (null (file-attribute-type attributes))
+         (cons (file-attribute-modification-time attributes)
+               (file-attribute-size attributes)))))
+
+(defun opencode--indent-read-file (file)
+  "Return the indentation rules Emacs Lisp FILE declares, as `opencode--indent-scan'."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (delay-mode-hooks (emacs-lisp-mode))
+    (opencode--indent-scan)))
+
+(defun opencode--indent-file-rules (file stamp)
+  "Return the indentation rules of FILE, whose stamp is STAMP.
+FILE is read again only when STAMP differs from the one its rules were
+read at.  A file that cannot be read declares nothing."
+  (let ((cached (gethash file opencode--indent-file-rules)))
+    (if (and cached (equal (car cached) stamp))
+        (cdr cached)
+      (condition-case nil
+          (let ((rules (opencode--indent-read-file file)))
+            (puthash file (cons stamp rules) opencode--indent-file-rules)
+            rules)
+        (file-error
+         (remhash file opencode--indent-file-rules)
+         nil)))))
+
+(defun opencode--indent-project-rules (project)
+  "Return the indentation rules of PROJECT's Emacs Lisp files, a hash table.
+A name declared in several files takes the rule of the file
+`project-files' lists first.  Only the files whose modification time or
+size changed are read again."
+  (let* ((root (project-root project))
+         (stamps (mapcan (lambda (file)
+                           (and (string-suffix-p ".el" file)
+                                (list (cons file (opencode--indent-file-stamp file)))))
+                         (project-files project)))
+         (cached (gethash root opencode--indent-projects)))
+    (if (and cached (equal (car cached) stamps))
+        (cdr cached)
+      (let ((rules (make-hash-table :test #'equal))
+            (files (make-hash-table :test #'equal)))
+        (pcase-dolist (`(,file . ,stamp) stamps)
+          (puthash file t files)
+          (when stamp
+            (pcase-dolist (`(,name . ,rule) (opencode--indent-file-rules file stamp))
+              (unless (gethash name rules)
+                (puthash name rule rules)))))
+        (pcase-dolist (`(,file . ,_) (car cached))
+          (unless (gethash file files)
+            (remhash file opencode--indent-file-rules)))
+        (puthash root (cons stamps rules) opencode--indent-projects)
+        rules))))
+
+(defun opencode--indent-overrides ()
+  "Return the project's indentation rules for the current Emacs Lisp buffer.
+The value holds entries of `lisp-indent-local-overrides', for the names
+this Emacs knows no rule for.  The buffer's own declarations win over
+those of the other files of its project.  A transient project, a mere
+directory, adds none: listing its files would walk the whole tree.  A
+rule naming a function this Emacs does not define is left out.  Each
+name given a rule is interned, as the indenter finds names with
+`intern-soft'; no symbol property changes."
+  (let* ((project (project-current nil default-directory))
+         (shared (and project
+                      (not (eq (car-safe project) 'transient))
+                      (opencode--indent-project-rules project)))
+         (own (opencode--indent-scan))
+         (seen (make-hash-table :test #'equal))
+         (overrides nil)
+         ;; The names are whole: no shorthand of this buffer applies.
+         (read-symbol-shorthands nil))
+    (cl-flet ((add (name rule)
+                (unless (gethash name seen)
+                  (puthash name t seen)
+                  (when-let* ((rule (if (stringp rule)
+                                        (let ((function (intern-soft rule)))
+                                          (and function (fboundp function) function))
+                                      rule)))
+                    (let ((symbol (intern name)))
+                      (unless (or (function-get symbol 'lisp-indent-function)
+                                  (get symbol 'lisp-indent-hook))
+                        (push (cons symbol rule) overrides)))))))
+      (pcase-dolist (`(,name . ,rule) own)
+        (add name rule))
+      (when shared
+        (maphash #'add shared)))
+    (nreverse overrides)))
+
+(defun opencode--call-with-indent-rules (function)
+  "Call FUNCTION with the current buffer's project indentation rules in force.
+In an Emacs Lisp buffer, when `opencode-indent-project-rules' is
+non-nil, the rules of `opencode--indent-overrides' follow the entries
+of `lisp-indent-local-overrides' while FUNCTION runs.  The variable is
+restored afterwards."
+  (let ((overrides (and opencode-indent-project-rules
+                        (derived-mode-p 'emacs-lisp-mode)
+                        (opencode--indent-overrides))))
+    (if (null overrides)
+        (funcall function)
+      (let ((local (local-variable-p 'lisp-indent-local-overrides))
+            (old lisp-indent-local-overrides))
+        (unwind-protect
+            (progn
+              (setq-local lisp-indent-local-overrides (append old overrides))
+              (funcall function))
+          (if local
+              (setq-local lisp-indent-local-overrides old)
+            (kill-local-variable 'lisp-indent-local-overrides)))))))
+
 ;;;; Indentation
 
 (defun opencode--range-regions (ranges)
@@ -281,13 +516,15 @@ reindent the top-level forms the ranges overlap, and others the lines."
                     (funcall opencode-org-indent-function regions))
                 (when (derived-mode-p 'lisp-data-mode)
                   (setq regions (mapcar #'opencode--lisp-form-region regions)))
-                (dolist (region (mapcar (lambda (region)
-                                          (cons (copy-marker (car region))
-                                                (copy-marker (cdr region) t)))
-                                        regions))
-                  (indent-region (car region) (cdr region))
-                  (set-marker (car region) nil)
-                  (set-marker (cdr region) nil))))
+                (opencode--call-with-indent-rules
+                 (lambda ()
+                   (dolist (region (mapcar (lambda (region)
+                                             (cons (copy-marker (car region))
+                                                   (copy-marker (cdr region) t)))
+                                           regions))
+                     (indent-region (car region) (cdr region))
+                     (set-marker (car region) nil)
+                     (set-marker (cdr region) nil))))))
             (when (buffer-modified-p)
               (message "OpenCode indented %s" (abbreviate-file-name file))
               (opencode-save-edited-file file))))

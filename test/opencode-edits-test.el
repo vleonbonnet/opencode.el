@@ -55,6 +55,246 @@
           (should (= (length seen) 1)))
       (delete-file file))))
 
+;;;; Indentation rules of the project
+
+(defun opencode-test-file-text (file)
+  "Return the text of FILE."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (buffer-string)))
+
+(defun opencode-test-write (file text)
+  "Write TEXT to FILE, making its directory."
+  (make-directory (file-name-directory file) t)
+  (with-temp-file file
+    (insert text)))
+
+(defun opencode-test-indent-fixture (name)
+  "Return the text of NAME in the fixtures of the indentation rules."
+  (opencode-test-file-text
+   (expand-file-name (concat "fixtures/indent-rules/" name) opencode-test-directory)))
+
+(defun opencode-test-flatten-form (text start)
+  "Return TEXT with the top-level form beginning with START unindented.
+The lines of the form lose their indentation, but those starting in a
+string.  The value is (TEXT . LINE), LINE a line in the middle of the
+form."
+  (with-temp-buffer
+    (insert text)
+    (delay-mode-hooks (emacs-lisp-mode))
+    (goto-char (point-min))
+    (search-forward (concat "\n" start))
+    (let* ((beg (1+ (match-beginning 0)))
+           (end (copy-marker (progn (goto-char beg) (forward-sexp) (point))))
+           (line (/ (+ (line-number-at-pos beg) (line-number-at-pos end)) 2)))
+      (goto-char beg)
+      (while (and (zerop (forward-line 1)) (< (point) end))
+        (unless (nth 3 (syntax-ppss))
+          (delete-horizontal-space)))
+      (cons (buffer-string) line))))
+
+(defmacro opencode-test-with-lisp-project (root files &rest body)
+  "Run BODY with ROOT bound to the directory of a new Git project of FILES.
+FILES is an alist of (NAME . TEXT), NAME relative to ROOT.  The
+indentation rules cached before are hidden from BODY, and Lisp is
+indented with spaces, as the fixtures are."
+  (declare (indent 2) (debug t))
+  `(let ((,root (file-name-as-directory (make-temp-file "opencode-indent-rules-" t)))
+         (opencode--indent-file-rules (make-hash-table :test #'equal))
+         (opencode--indent-projects (make-hash-table :test #'equal))
+         (indent-tabs-mode nil))
+     (unwind-protect
+         (progn
+           (pcase-dolist (`(,name . ,text) ,files)
+             (opencode-test-write (expand-file-name name ,root) text))
+           (let ((default-directory ,root))
+             (should (zerop (process-file "git" nil nil nil "init" "--quiet"))))
+           ,@body)
+       (delete-directory ,root t))))
+
+(ert-deftest opencode-test-indent-rules-read ()
+  "Rules are read from declarations, never evaluated, and reading interns nothing.
+Declarations in comments and strings, of rules that are no rule, and in
+forms that do not read are left out; the last of a name's wins, and the
+buffer's shorthands apply."
+  (with-temp-buffer
+    (insert ";;; scan.el --- Rules  -*- lexical-binding: t; -*-\n"
+            "(defmacro opencode-test-scan-one (x &rest body)\n  \"Doc.\"\n"
+            "  (declare (indent 1) (debug t))\n  `(list ,x ,@body))\n"
+            "(defun opencode-test-scan-two (&rest body)\n  (declare (indent defun))\n  body)\n"
+            "(cl-defmacro opencode-test-scan-three (&rest body)\n  (declare (indent 'defun))\n  body)\n"
+            "(put 'opencode-test-scan-four 'lisp-indent-function 2)\n"
+            "(function-put #'opencode-test-scan-five 'lisp-indent-function"
+            " #'opencode-test-scan-indenter)\n"
+            "(defmacro opencode-test-scan-six (&rest body)\n"
+            "  (declare (indent (lambda (&rest _) 0)))\n  body)\n"
+            "(defmacro opencode-test-scan-seven (&rest body)\n  (declare (indent nil))\n  body)\n"
+            "(put opencode-test-scan-variable 'lisp-indent-function 1)\n"
+            ";; (defmacro opencode-test-scan-comment (&rest body) (declare (indent 1)) body)\n"
+            "(defun opencode-test-scan-string ()\n"
+            "  \"(defmacro opencode-test-scan-in-string (&rest body) (declare (indent 1)) body)\")\n"
+            "(defmacro opencode-test-scan-one (x y &rest body)\n"
+            "  (declare (indent 2))\n  `(list ,x ,y ,@body))\n"
+            "(defmacro ts-with (&rest body)\n  (declare (indent 0))\n  body)\n"
+            "(defmacro opencode-test-scan-broken (&rest body)\n  (declare (indent 1)\n"
+            ";; Local Variables:\n"
+            ";; read-symbol-shorthands: ((\"ts-\" . \"opencode-test-scan-short-\"))\n"
+            ";; End:\n")
+    (delay-mode-hooks (emacs-lisp-mode))
+    (should (equal (opencode--indent-scan)
+                   '(("opencode-test-scan-one" . 2)
+                     ("opencode-test-scan-two" . defun)
+                     ("opencode-test-scan-three" . defun)
+                     ("opencode-test-scan-four" . 2)
+                     ("opencode-test-scan-five" . "opencode-test-scan-indenter")
+                     ("opencode-test-scan-short-with" . 0))))
+    (dolist (name '("opencode-test-scan-one" "opencode-test-scan-two" "opencode-test-scan-four"
+                    "opencode-test-scan-five" "opencode-test-scan-indenter" "opencode-test-scan-six"
+                    "opencode-test-scan-variable" "opencode-test-scan-comment"
+                    "opencode-test-scan-in-string" "opencode-test-scan-short-with" "ts-with"
+                    "opencode-test-scan-broken"))
+      (should-not (intern-soft name)))))
+
+(ert-deftest opencode-test-indent-rules-unusable ()
+  "A rule naming no function of this Emacs is left out, and a name with a rule keeps it.
+Outside a project, only the edited file's declarations count."
+  (let ((directory (file-name-as-directory (make-temp-file "opencode-indent-alone-" t)))
+        (project-find-functions nil))
+    (unwind-protect
+        (let ((file (expand-file-name "alone.el" directory))
+              (declarations
+               (concat "(defmacro opencode-test-alone-mine (x &rest body)\n"
+                       "  (declare (indent 1))\n  body)\n"
+                       "(defmacro opencode-test-alone-unknown (&rest body)\n"
+                       "  (declare (indent opencode-test-alone-no-indenter))\n  body)\n"
+                       "(defmacro opencode-test-alone-known (&rest body)\n"
+                       "  (declare (indent ignore))\n  body)\n"
+                       "(put 'when 'lisp-indent-function 3)\n")))
+          (with-temp-buffer
+            (insert declarations)
+            (delay-mode-hooks (emacs-lisp-mode))
+            (let ((default-directory directory))
+              (should (equal (opencode--indent-overrides)
+                             '((opencode-test-alone-mine . 1) (opencode-test-alone-known . ignore))))))
+          (opencode-test-write file (concat declarations
+                                            "(opencode-test-alone-mine x\n(y))\n"
+                                            "(opencode-test-alone-unknown\n(y))\n"
+                                            "(when a\n(b))\n"))
+          (opencode-indent-edited-file file nil)
+          (should (equal (opencode-test-file-text file)
+                         (concat declarations
+                                 "(opencode-test-alone-mine x\n  (y))\n"
+                                 "(opencode-test-alone-unknown\n (y))\n"
+                                 "(when a\n  (b))\n")))
+          (should (eql (function-get 'when 'lisp-indent-function) 1))
+          (should-not (intern-soft "opencode-test-alone-no-indenter"))
+          (should-not (intern-soft "opencode-test-alone-unknown")))
+      (delete-directory directory t))))
+
+(ert-deftest opencode-test-indent-project-rules ()
+  "An edited form is reindented by the rules of macros its project declares.
+The fixture is a trimmed copy of drover's tests, whose macros are
+declared in the edited file and in another file of its project, and
+were never loaded.  Only the edited form changes, and neither a symbol
+property nor an override of the buffer outlives the indenting."
+  (skip-unless (executable-find "git"))
+  (let* ((usage (opencode-test-indent-fixture "drover-usage-test.el"))
+         (names '("drover-test-with-backend" "drover-test-with-homes" "drover-usage-test-with"))
+         (plists (lambda ()
+                   (mapcar (lambda (name)
+                             (when-let* ((symbol (intern-soft name)))
+                               (symbol-plist symbol)))
+                           names)))
+         (before (funcall plists)))
+    (dolist (name names)
+      (should-not (fboundp (intern-soft name))))
+    (opencode-test-with-lisp-project root
+        `(("test/drover-test-helpers.el" . ,(opencode-test-indent-fixture "drover-test-helpers.el"))
+          ("test/drover-usage-test.el" . ,usage))
+      (let ((file (expand-file-name "test/drover-usage-test.el" root)))
+        ;; Written whole, the file is left as it is.
+        (opencode-indent-edited-file file nil)
+        (should (equal (opencode-test-file-text file) usage))
+        (dolist (start '("(defmacro drover-usage-test-with"
+                         "(ert-deftest drover-usage-test-claude-code-appended"
+                         "(ert-deftest drover-test-attention-sessions"))
+          (pcase-let ((`(,flat . ,line) (opencode-test-flatten-form usage start)))
+            (should-not (equal flat usage))
+            (opencode-test-write file flat)
+            (opencode-indent-edited-file file (list (cons line line)))
+            (should (equal (opencode-test-file-text file) usage))))
+        ;; Without the rules, the body of a call is indented as its arguments.
+        (pcase-let ((`(,flat . ,line) (opencode-test-flatten-form
+                                       usage "(ert-deftest drover-usage-test-claude-code-appended")))
+          (opencode-test-write file flat)
+          (let ((opencode-indent-project-rules nil))
+            (opencode-indent-edited-file file (list (cons line line))))
+          (should-not (equal (opencode-test-file-text file) usage)))))
+    (should (equal (funcall plists) before))
+    (should-not (default-value 'lisp-indent-local-overrides))))
+
+(ert-deftest opencode-test-indent-rules-cached ()
+  "A project's files are read once, then only when they change or appear.
+The rules of a file that is gone are forgotten."
+  (skip-unless (executable-find "git"))
+  (opencode-test-with-lisp-project root
+      '(("a.el" . "(defmacro opencode-test-cache-a (x &rest body)\n  (declare (indent 1))\n  `(list ,x ,@body))\n")
+        ("b.el" . "(opencode-test-cache-a x\n(y))\n"))
+    (let ((a (expand-file-name "a.el" root))
+          (b (expand-file-name "b.el" root))
+          (c (expand-file-name "c.el" root))
+          (reads nil))
+      (cl-letf* ((read-file (symbol-function 'opencode--indent-read-file))
+                 ((symbol-function 'opencode--indent-read-file)
+                  (lambda (file)
+                    (push (file-name-nondirectory file) reads)
+                    (funcall read-file file))))
+        (cl-flet ((indent ()
+                    (setq reads nil)
+                    (opencode-indent-edited-file b nil)
+                    (list (sort reads #'string<) (opencode-test-file-text b))))
+          (should (equal (indent) '(("a.el" "b.el") "(opencode-test-cache-a x\n  (y))\n")))
+          ;; Indenting saved b.el.
+          (should (equal (car (indent)) '("b.el")))
+          (should (equal (car (indent)) nil))
+          (opencode-test-write a (string-replace "(indent 1)" "(indent 2)" (opencode-test-file-text a)))
+          (set-file-times a (time-add nil 10))
+          (should (equal (indent) '(("a.el") "(opencode-test-cache-a x\n    (y))\n")))
+          (opencode-test-write c "(defmacro opencode-test-cache-c (&rest body)\n  (declare (indent 0))\n  `(progn ,@body))\n")
+          (opencode-test-write b "(opencode-test-cache-c\n(y))\n")
+          (should (equal (indent) '(("b.el" "c.el") "(opencode-test-cache-c\n  (y))\n")))
+          (delete-file c)
+          (opencode-test-write b "(opencode-test-cache-c\n(y))\n")
+          (should (equal (indent) '(("b.el") "(opencode-test-cache-c\n (y))\n")))
+          (should-not (gethash c opencode--indent-file-rules)))))))
+
+(ert-deftest opencode-test-indent-rules-yield ()
+  "The buffer's own overrides win over the project's rules and are kept.
+A transient project, a mere directory, lends no rules."
+  (skip-unless (executable-find "git"))
+  (opencode-test-with-lisp-project root
+      '(("a.el" . "(defmacro opencode-test-yield-a (x &rest body)\n  (declare (indent 1))\n  `(list ,x ,@body))\n")
+        ("b.el" . "(opencode-test-yield-a x\n(y))\n"))
+    (let* ((b (expand-file-name "b.el" root))
+           (buffer (find-file-noselect b)))
+      (unwind-protect
+          (with-current-buffer buffer
+            (setq-local lisp-indent-local-overrides '((opencode-test-yield-a . 2)))
+            (opencode-indent-edited-file b nil)
+            (should (equal (buffer-string) "(opencode-test-yield-a x\n    (y))\n"))
+            (should (equal lisp-indent-local-overrides '((opencode-test-yield-a . 2))))
+            (kill-local-variable 'lisp-indent-local-overrides)
+            (opencode-test-write b "(opencode-test-yield-a x\n(y))\n")
+            (opencode-indent-edited-file b nil)
+            (should (equal (buffer-string) "(opencode-test-yield-a x\n  (y))\n"))
+            (should-not (local-variable-p 'lisp-indent-local-overrides))
+            (opencode-test-write b "(opencode-test-yield-a x\n(y))\n")
+            (let ((project-find-functions (list (lambda (directory) (cons 'transient directory)))))
+              (opencode-indent-edited-file b nil))
+            (should (equal (buffer-string)
+                           (concat "(opencode-test-yield-a x\n" (make-string 23 ?\s) "(y))\n"))))
+        (kill-buffer buffer)))))
+
 (ert-deftest opencode-test-tool-edited-files ()
   "Edited files and line ranges come from the tool's diffs, writes from its input."
   (let ((patch (concat "Index: C:\\w\\notes.txt\n===\n--- C:\\w\\notes.txt\n+++ C:\\w\\notes.txt\n"
