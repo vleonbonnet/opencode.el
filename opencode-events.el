@@ -505,17 +505,16 @@ and the stream then reopens while session buffers are open or the
 session registry has clients; otherwise the next session opened
 reconnects.  Every client loses the service, and running turns resume
 once one starts, though their current step starts over, so
-interactively this asks first while any runs.  It is the local
-service, whatever the current buffer: Emacs never stops a remote one."
+interactively this asks first while any runs.  A session that only
+waits for the user's answer to a question is not running a turn then:
+the next service asks the question again, and this says how many will.
+It is the local service, whatever the current buffer: Emacs never stops
+a remote one."
   (interactive)
   (when (process-live-p opencode-service--starter)
     (user-error "An OpenCode service start, restart or stop is already running"))
-  (when-let* (((called-interactively-p 'any))
-              (running (opencode-service-running-sessions))
-              ((> running 0)))
-    (unless (yes-or-no-p (format "%d OpenCode session%s running a turn; stop the service anyway? "
-                                 running (if (= running 1) " is" "s are")))
-      (user-error "Stop cancelled")))
+  (when (called-interactively-p 'any)
+    (opencode-service--confirm "stop" "once a service starts"))
   (opencode-with-service nil
     (opencode-service--stop-local callback errback)))
 

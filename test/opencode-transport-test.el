@@ -361,6 +361,69 @@ Any request starts a service by itself, and open buffers must not go stale."
     (delete-file (opencode-test-service-registration opencode-test-service))
     (should-not (opencode-service-running-sessions))))
 
+(defun opencode-test-serve-active (running waiting)
+  "Have the fake service list RUNNING sessions working and WAITING only waiting on a question."
+  (let ((sessions (append
+                   (mapcar (lambda (n) `(,(intern (format "ses_run%d" n)) (type . "running")))
+                           (number-sequence 1 running))
+                   (mapcar (lambda (n) `(,(intern (format "ses_ask%d" n))
+                                         (type . "running") (experimental (waiting . "question"))))
+                           (number-sequence 1 waiting)))))
+    (setf (opencode-test-service-routes opencode-test-service)
+          (list (cons "/api/session/active" (lambda (_) `(200 . ((data . ,sessions)))))))))
+
+(ert-deftest opencode-test-running-sessions-skip-questions ()
+  "A session the service marks as only waiting on a question runs no turn."
+  (opencode-test-with-service
+    (opencode-test-serve-active 1 2)
+    (should (equal (opencode-service-session-counts) '(1 . 2)))
+    (should (= (opencode-service-running-sessions) 1))
+    (opencode-test-serve-active 0 3)
+    (should (= (opencode-service-running-sessions) 0))))
+
+(ert-deftest opencode-test-restart-asks-for-turns-not-questions ()
+  "An interactive restart asks while turns run, and tells how many questions come back."
+  (opencode-test-with-service
+    (let ((prompts nil)
+          (messages nil)
+          (restarts 0))
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (prompt) (push prompt prompts) nil))
+                ((symbol-function 'message)
+                 (lambda (format &rest arguments) (push (apply #'format-message format arguments) messages)))
+                ((symbol-function 'opencode-service--restart) (lambda (&rest _) (cl-incf restarts))))
+        (opencode-test-serve-active 1 2)
+        (should (equal (cadr (should-error (call-interactively #'opencode-service-restart) :type 'user-error))
+                       "Restart cancelled"))
+        (should (equal prompts '("1 OpenCode session is running a turn (2 sessions waiting on a question will ask it again after the restart); restart the service anyway? ")))
+        (should (= restarts 0))
+        ;; Only questions wait: nothing is asked, and they come back after the restart.
+        (setq prompts nil)
+        (opencode-test-serve-active 0 1)
+        (call-interactively #'opencode-service-restart)
+        (should-not prompts)
+        (should (equal messages '("OpenCode: 1 session waiting on a question will ask it again after the restart")))
+        (should (= restarts 1))))))
+
+(ert-deftest opencode-test-stop-asks-for-turns-not-questions ()
+  "An interactive stop asks while turns run, not while sessions only wait on a question."
+  (opencode-test-with-service
+    (let ((prompts nil)
+          (messages nil)
+          (stops 0))
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (prompt) (push prompt prompts) t))
+                ((symbol-function 'message)
+                 (lambda (format &rest arguments) (push (apply #'format-message format arguments) messages)))
+                ((symbol-function 'opencode-service--stop-local) (lambda (&rest _) (cl-incf stops))))
+        (opencode-test-serve-active 2 1)
+        (call-interactively #'opencode-service-stop)
+        (should (equal prompts '("2 OpenCode sessions are running a turn (1 session waiting on a question will ask it again once a service starts); stop the service anyway? ")))
+        (setq prompts nil)
+        (opencode-test-serve-active 0 2)
+        (call-interactively #'opencode-service-stop)
+        (should-not prompts)
+        (should (equal messages '("OpenCode: 2 sessions waiting on a question will ask it again once a service starts")))
+        (should (= stops 2))))))
+
 (ert-deftest opencode-test-event-stream ()
   "Frames are decoded once complete, whatever the chunking; comments are skipped."
   (opencode-test-with-service

@@ -530,19 +530,54 @@ answers in tens of milliseconds, which this waits for."
                         (plist-get connection :version)
                         (opencode-service-installed-version))))
 
-(defun opencode-service-running-sessions ()
-  "Return the number of sessions running a turn, or nil when unreachable.
-That is the local service, which Emacs may restart or stop."
+(defun opencode-service-session-counts ()
+  "Return (RUNNING . WAITING) for the local service, or nil when unreachable.
+RUNNING is the number of sessions running a turn.  WAITING is the
+number of sessions whose only open work is waiting for the user's
+answer to a question, which `/api/session/active' marks with
+`experimental.waiting': a restart or a stop loses nothing of them,
+since the next service asks the question again."
   (when-let* ((connection (or opencode-service-connection (opencode-service-read-registration))))
     (condition-case nil
-        (let ((response (opencode-transport-request-sync
-                         'get (concat (plist-get connection :url) "/api/session/active")
-                         :headers `(("Authorization" . ,(opencode-service-authorization connection)))
-                         :as (lambda () (json-parse-buffer :object-type 'alist :null-object nil
-                                                           :false-object nil))
-                         :connect-timeout 2 :timeout 5)))
-          (length (alist-get 'data response)))
+        (let* ((response (opencode-transport-request-sync
+                          'get (concat (plist-get connection :url) "/api/session/active")
+                          :headers `(("Authorization" . ,(opencode-service-authorization connection)))
+                          :as (lambda () (json-parse-buffer :object-type 'alist :null-object nil
+                                                            :false-object nil))
+                          :connect-timeout 2 :timeout 5))
+               (sessions (alist-get 'data response))
+               (waiting (seq-count (lambda (session)
+                                     (equal (alist-get 'waiting (alist-get 'experimental (cdr session)))
+                                            "question"))
+                                   sessions)))
+          (cons (- (length sessions) waiting) waiting))
       (error nil))))
+
+(defun opencode-service-running-sessions ()
+  "Return the number of sessions running a turn, or nil when unreachable.
+That is the local service, which Emacs may restart or stop.  A session
+whose only open work is waiting for the user's answer to a question
+does not count: the next service asks the question again, so a restart
+loses nothing of it.  See `opencode-service-session-counts'."
+  (car (opencode-service-session-counts)))
+
+(defun opencode-service--confirm (action again)
+  "Ask before ACTION, a verb, of the local service while sessions run a turn.
+Signal a `user-error' when the user declines.  Sessions that only wait
+on a question do not ask, but the question and the message say how many
+there are, and AGAIN when their questions show again."
+  (pcase-let* ((`(,running . ,waiting) (or (opencode-service-session-counts) '(0 . 0)))
+               (questions (and (> waiting 0)
+                               (format "%d session%s waiting on a question will ask it again %s"
+                                       waiting (if (= waiting 1) "" "s") again))))
+    (cond
+     ((> running 0)
+      (unless (yes-or-no-p (format "%d OpenCode session%s running a turn%s; %s the service anyway? "
+                                   running (if (= running 1) " is" "s are")
+                                   (if questions (format " (%s)" questions) "")
+                                   action))
+        (user-error "%s cancelled" (capitalize action))))
+     (questions (message "OpenCode: %s" questions)))))
 
 (defun opencode-service-restart (&optional callback errback)
   "Restart the shared service, then call CALLBACK with the new connection.
@@ -550,17 +585,15 @@ ERRBACK, when given, receives an error message instead on failure.
 Requests made meanwhile wait for the restarted service.  Every client
 reconnects by itself; running turns resume after the restart, though
 their current step starts over, so interactively this asks first while
-any runs.  It is the local service, whatever the current buffer: Emacs
-never restarts a remote one."
+any runs.  A session that only waits for the user's answer to a
+question is not running a turn then: the restarted service asks the
+question again, and this says how many will.  It is the local service,
+whatever the current buffer: Emacs never restarts a remote one."
   (interactive)
   (when (process-live-p opencode-service--starter)
     (user-error "An OpenCode service start, restart or stop is already running"))
-  (when-let* (((called-interactively-p 'any))
-              (running (opencode-service-running-sessions))
-              ((> running 0)))
-    (unless (yes-or-no-p (format "%d OpenCode session%s running a turn; restart the service anyway? "
-                                 running (if (= running 1) " is" "s are")))
-      (user-error "Restart cancelled")))
+  (when (called-interactively-p 'any)
+    (opencode-service--confirm "restart" "after the restart"))
   (opencode-with-service nil
     (opencode-service--restart callback errback)))
 
