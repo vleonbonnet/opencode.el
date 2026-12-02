@@ -549,7 +549,7 @@ ANSWERED tells that the expansion shows the answers rather than the keys."
          (body (+ start (string-search "Justin asked" text)))
          (question (+ start (string-search "❓ Post the reply above?" text))))
     (should (string-prefix-p "Justin asked whether hardening goes to the QSRR.\n\nDraft reply:\n\n> Hi Justin," text))
-    (should (string-search (if answered "  ✓  Post it" "  1  Post it") text))
+    (should (string-search (if answered "  ✓ Post it" "  1. Post it") text))
     (should (< body question))
     ;; The question is verbatim, the body Markdown, its table laid out as an answer's.
     (should (equal (opencode-fontify-kinds question) '(verbatim)))
@@ -595,57 +595,91 @@ ANSWERED tells that the expansion shows the answers rather than the keys."
         (opencode-expand-block block)
         (opencode-test-check-question-body block t)))))
 
-(ert-deftest opencode-test-question-body-in-transient ()
-  "The question transient shows the body before the question: whole when no window shows its block, else cut."
+(ert-deftest opencode-test-question-body-in-panel ()
+  "The question panel shows a question's body whole, read as Markdown, before the question."
   (opencode-test-with-server
     (let* ((id (opencode-test-scenario "question"))
            (buffer (opencode-test-open-empty id)))
       (opencode-test-turn id "started")
       (opencode-test-question-with-body id "msg_body" "call_body")
-      ;; Answered in place, the menu holds the body whole, which its keys scroll.
-      (opencode-test-in-place id
-        (opencode-respond-session id nil t)
-        (should (opencode-transient-displayed-p 'opencode-question-transient))
-        (let ((heading (substring-no-properties opencode-question--heading)))
-          (should (string-search (concat opencode-test-question-body "\n\nPost the reply above?") heading))
-          (should-not (string-search "the rest shows" heading)))
-        (should (buffer-local-value 'word-wrap transient--buffer))
-        (opencode-test-keys "C-g"))
-      ;; Answered where the transcript shows its block, the menu shows what fits.
-      (let ((opencode-question-body-height 4))
-        (opencode-test-with-transients buffer
-          (with-current-buffer buffer (opencode-respond))
-          (should (opencode-transient-displayed-p 'opencode-question-transient))
-          (should (equal (substring-no-properties opencode-question--heading)
-                         (concat "Justin asked whether hardening goes to the QSRR.\n\nDraft reply:\n"
-                                 "… the rest shows in the question's block in the transcript, which C-v and M-v scroll"
-                                 "\n\nPost the reply above?")))
-          (should (eq (get-text-property 0 'face (car (last (split-string opencode-question--heading "\n"))))
-                      'transient-heading))
-          (opencode-test-keys "1")))
+      (opencode-test-with-transients buffer
+        (with-current-buffer buffer (opencode-respond))
+        (let ((text (opencode-test-panel-text)))
+          (should (string-prefix-p "Justin asked whether hardening goes to the QSRR.\n\nDraft reply:" text))
+          (should (< (string-search "Sends it now" text) (string-search "❓ Post the reply above?" text)))
+          ;; Its markup hidden, its emphasis shown.
+          (should-not (string-search "**" text))
+          (with-current-buffer opencode-question-buffer-name
+            (should (memq 'markdown-ts-bold
+                          (ensure-list (get-text-property (1+ (string-search "yes" text)) 'face))))))
+        ;; One question: choosing answers it.
+        (opencode-test-keys "1"))
       (should (equal (car (opencode-test-requests-to 'post "/form/frm_body/reply"))
                      '((answer (q0 . "Post it"))))))))
 
-(ert-deftest opencode-test-form-field-body ()
-  "A field of another form shows its body above the line of its prompt, where its description shows."
+(ert-deftest opencode-test-form-in-panel ()
+  "Another tool's form shows in the panel under its title, its body first; an option's value answers it."
   (opencode-test-with-server
     (let* ((id (opencode-test-scenario "read-tools"))
            (buffer (opencode-test-open-empty id))
-           (form (copy-tree (opencode-test-tool-form "call_none")))
-           (prompts nil))
+           (form (copy-tree (opencode-test-tool-form "call_none"))))
       (setf (alist-get 'body (car (alist-get 'fields form))) "Exa sees the **query** only.\n")
       (with-current-buffer buffer (opencode-form-queue form))
-      (opencode-test-in-place id
-        (cl-letf (((symbol-function 'completing-read)
-                   (lambda (prompt &rest _) (push prompt prompts) "Allow search via Exa")))
-          (opencode-respond-session id nil t)))
-      (should (equal (mapcar #'substring-no-properties prompts)
-                     (list (concat "Exa sees the **query** only.\n\n"
-                                   (opencode-test-session-title id)
-                                   " · Allow OpenCode to search the web for up-to-date information?: "))))
-      (should (eq (get-text-property 0 'face (car prompts)) 'default))
+      (opencode-test-with-transients buffer
+        (with-current-buffer buffer (opencode-respond))
+        (let ((text (opencode-test-panel-text)))
+          (should (string-prefix-p "Web Search\n\nExa sees the query only.\n\n❓ Allow OpenCode to search the web" text))
+          (should (string-search "1. Allow search via Exa\n  2. Disable web search\n" text))
+          ;; Its field takes no answer of one's own.
+          (should-not (string-search "Type your own answer" text)))
+        (opencode-test-keys "1"))
       (should (equal (car (opencode-test-requests-to 'post "/form/frm_websearch/reply"))
-                     '((answer (choice . "Allow search via Exa"))))))))
+                     '((answer (choice . "allow"))))))))
+
+(defun opencode-test-typed-fields (session)
+  "Return a form of SESSION with a field of each kind, one asked only on a condition."
+  `((id . "frm_kinds") (sessionID . ,session) (title . "Setup")
+    (metadata (kind . "elicitation"))
+    (fields ((key . "ok") (type . "boolean") (title . "Proceed") (description . "Proceed?"))
+            ((key . "why") (type . "string") (title . "Why") (description . "Why?") (required . t)
+             (when ((key . "ok") (op . "eq") (value . t))))
+            ((key . "count") (type . "integer") (title . "Count") (description . "How many?")
+             (minimum . 1) (maximum . 5))
+            ((key . "tags") (type . "multiselect") (title . "Tags") (description . "Which tags?")
+             (maxItems . 2)
+             (options ((value . "a") (label . "Alpha")) ((value . "b") (label . "Beta"))
+                      ((value . "c") (label . "Gamma")))))))
+
+(ert-deftest opencode-test-form-field-kinds ()
+  "Fields of every kind are answered in the panel, their answers checked, a field asked once its condition holds."
+  (opencode-test-with-server
+    (let* ((id (opencode-test-scenario "read-tools"))
+           (buffer (opencode-test-open-empty id)))
+      (with-current-buffer buffer (opencode-form-queue (opencode-test-typed-fields id)))
+      (opencode-test-with-transients buffer
+        (with-current-buffer buffer (opencode-respond))
+        ;; Why is not asked before Proceed is answered yes.
+        (should (equal (opencode-test-panel-line 'header-line-format)
+                       " ☐ Proceed  ☐ Count  ☐ Tags  ✔ Submit "))
+        (should (string-search "1. Yes\n  2. No\n" (opencode-test-panel-text)))
+        (opencode-test-keys "2")
+        (should (string-search "❓ How many?\nType a whole number from 1 to 5" (opencode-test-panel-text)))
+        (opencode-test-keys "9 RET")
+        (should (string-search "⚠ Type 5 or less." (opencode-test-panel-text)))
+        (opencode-test-keys "DEL 3 RET")
+        (should (string-search "❓ Which tags?" (opencode-test-panel-text)))
+        (opencode-test-keys "<backtab> <backtab> 1")
+        (should (string-search "❓ Why?" (opencode-test-panel-text)))
+        ;; Submitting without the answer it requires shows it again, saying so.
+        (opencode-test-keys "TAB C-c C-c")
+        (should (string-search "❓ Why?" (opencode-test-panel-text)))
+        (should (string-search "⚠ This question needs an answer." (opencode-test-panel-text)))
+        (opencode-test-keys "b e c a u s e RET TAB 1 2 3 C-c C-c")
+        (should (string-search "⚠ Choose 2 at most." (opencode-test-panel-text)))
+        (opencode-test-keys "3 C-c C-c"))
+      (should (equal (car (opencode-test-requests-to 'post "/form/frm_kinds/reply"))
+                     '((answer (ok . t) (why . "because") (count . 3) (tags . ["a" "b"])))))
+      (with-current-buffer buffer (should-not (opencode-open-forms))))))
 
 (ert-deftest opencode-test-live-matches-replay-everywhere ()
   "Every recorded scenario renders the same live as when replayed."
@@ -659,7 +693,7 @@ ANSWERED tells that the expansion shows the answers rather than the keys."
           (opencode-test-dispatch (opencode-test-events id))
           (should (equal (cons scenario (opencode-test-text live)) (cons scenario replayed))))))))
 
-;;;; Answering in the transients
+;;;; Answering in the transients and the panel
 
 (defvar opencode-test-transient-buffer nil
   "Session buffer whose request `opencode-test-outer-respond' answers.")
@@ -676,8 +710,9 @@ ANSWERED tells that the expansion shows the answers rather than the keys."
 
 (defmacro opencode-test-with-transients (buffer &rest body)
   "Run BODY with session BUFFER selected, as when answering its requests by keys.
-Transients show their menu, when they do, in a window of their own
-below, and every one still active afterwards is left."
+Transients show their menu, when they do, and the question panel, in a
+window of their own below; every transient still active afterwards is
+left, and the panel closed."
   (declare (indent 1) (debug t))
   `(let ((opencode-test-transient-buffer ,buffer)
          (opencode--active-form nil)
@@ -688,23 +723,42 @@ below, and every one still active afterwards is left."
        (set-window-buffer (selected-window) opencode-test-transient-buffer)
        (cl-letf (((symbol-function 'display-buffer)
                   (lambda (buffer &rest _)
-                    (unless (equal (buffer-name (get-buffer buffer)) transient--buffer-name)
+                    (unless (member (buffer-name (get-buffer buffer))
+                                    (list transient--buffer-name opencode-question-buffer-name))
                       (ert-fail "Unexpected display"))
-                    (let ((window (split-window (frame-root-window) nil 'below)))
-                      (set-window-buffer window buffer)
-                      window))))
+                    (or (get-buffer-window buffer)
+                        (let ((window (split-window (frame-root-window) nil 'below)))
+                          (display-buffer-record-window 'window window (get-buffer buffer))
+                          (set-window-buffer window buffer)
+                          window)))))
          (unwind-protect (progn ,@body)
            (transient--emergency-exit)
-           (remove-hook 'transient-exit-hook #'opencode--question-on-exit)
+           (opencode-question-close)
            (remove-hook 'transient-exit-hook #'opencode--permission-on-exit))))))
 
 (defun opencode-test-keys (keys)
-  "Type KEYS, then run the timers showing the next question, as the command loop would."
-  (execute-kbd-macro (kbd keys))
-  (let ((deadline (+ (float-time) 5)))
-    (while (and (seq-find (lambda (timer) (eq (timer--function timer) #'opencode--question-show)) timer-list)
-                (< (float-time) deadline))
-      (accept-process-output nil 0.01))))
+  "Type KEYS, as the command loop would read them."
+  (execute-kbd-macro (kbd keys)))
+
+(defun opencode-test-panel-text ()
+  "Return the text of the question panel."
+  (with-current-buffer opencode-question-buffer-name
+    (buffer-substring-no-properties (point-min) (point-max))))
+
+(defun opencode-test-panel-line (format)
+  "Return the question panel's header line, or its mode line when FORMAT is `mode-line-format'.
+Read from the functions making them: `format-mode-line' gives nothing
+in a batch Emacs."
+  (with-current-buffer opencode-question-buffer-name
+    (string-replace "%%" "%" (substring-no-properties
+                              (if (eq format 'header-line-format)
+                                  (opencode-question--tab-line)
+                                (opencode-question--hints))))))
+
+(defun opencode-test-panel-shown-p ()
+  "Return non-nil when the question panel shows, selected."
+  (and (get-buffer opencode-question-buffer-name)
+       (eq (window-buffer (selected-window)) (get-buffer opencode-question-buffer-name))))
 
 (defun opencode-test-five-questions (session)
   "Return a question form of SESSION asking five questions, the third of several answers.
@@ -741,25 +795,38 @@ the messages shown."
             (with-current-buffer buffer (opencode-respond))
           (call-interactively #'opencode-test-outer-transient)
           (opencode-test-keys "A"))
-        (should (opencode-transient-displayed-p 'opencode-question-transient))
-        (should (equal (plist-get (opencode--active-entry) :index) 0))
+        (should (opencode-test-panel-shown-p))
+        (should (equal (plist-get (plist-get opencode--active-form :entry) :index) 0))
+        (should (string-prefix-p "❓ Question 0?\nChoose one answer, or type your own\n\n  1. Option 0.0\n     Means 0.0\n"
+                                 (opencode-test-panel-text)))
+        (should (string-search "  4. \n" (opencode-test-panel-text)))
+        (should (string-prefix-p " ↑↓ move  1-3 choose  RET choose  TAB next  C-c C-c submit"
+                                 (opencode-test-panel-line 'mode-line-format)))
         (opencode-test-keys "2")
         (funcall between buffer 0)
-        (should (equal opencode-question--heading
-                       (concat "Question 2/5 · Topic 1" (propertize "   M-p previous · M-n next" 'face 'shadow)
-                               "\nQuestion 1?")))
+        (should (string-prefix-p "❓ Question 1?" (opencode-test-panel-text)))
+        (should (string-prefix-p " ☑ Topic 0  ☐ Topic 1 " (opencode-test-panel-line 'header-line-format)))
         (opencode-test-keys "4")
         (funcall between buffer 1)
-        (should opencode-question--multiple)
-        (opencode-test-keys "1 3 C-c C-c")
+        (should (string-search "Choose any that apply" (opencode-test-panel-text)))
+        (opencode-test-keys "1 3")
+        (should (string-search "1. [x] Option 2.0" (opencode-test-panel-text)))
+        (should (string-search "2. [ ] Option 2.1" (opencode-test-panel-text)))
+        (opencode-test-keys "TAB")
         (funcall between buffer 2)
-        (opencode-test-keys "! m i n e RET")
+        (opencode-test-keys "5 m i n e RET")
         (funcall between buffer 3)
         ;; Back to the typed answer, kept, and on.
-        (opencode-test-keys "M-p")
-        (should (equal opencode-question--custom-text "mine"))
-        (opencode-test-keys "M-n")
-        (opencode-test-keys "3")))
+        (opencode-test-keys "<backtab>")
+        (should (string-search "  5. mine ✓\n" (opencode-test-panel-text)))
+        (opencode-test-keys "TAB 3")
+        ;; The review lists the answers, its cursor on its last row, which submits.
+        (let ((review (opencode-test-panel-text)))
+          (should (string-prefix-p "Review your answers\n\n  1. Topic 0  Option 0.1\n" review))
+          (should (string-search "  3. Topic 2  Option 2.0, Option 2.2\n  4. Topic 3  mine\n" review))
+          (should (string-suffix-p "  Submit answers\n" review)))
+        (opencode-test-keys "RET")
+        (should-not (get-buffer opencode-question-buffer-name))))
     (with-current-buffer buffer
       (should (equal (car (opencode-test-requests-to 'post (format "/form/%s/reply" "frm_five")))
                      '((answer (q0 . "v01") (q1 . "v13") (q2 . ["v20" "v22"]) (q3 . "mine") (q4 . "v42")))))
@@ -769,9 +836,7 @@ the messages shown."
 
 (ert-deftest opencode-test-question-from-another-transient ()
   "A form opened from another transient's suffix, as drover's menu does, is answered to the end.
-That transient's exit, which follows the question transient's setup,
-neither defers the question nor leaves it without a form.  Opened
-directly, it is answered alike."
+Opened directly, it is answered alike, and never said deferred."
   (dolist (direct '(nil t))
     (opencode-test-with-server
       (let ((messages (opencode-test-answer-five #'ignore direct)))
@@ -792,33 +857,110 @@ directly, it is answered alike."
            (1 (with-current-buffer buffer (opencode-form-sync)))
            (2 (with-current-buffer buffer (opencode-session-reload)))
            (3 (opencode-test-dispatch '(((type . "server.connected") (data))))))
+         (should (opencode-test-panel-shown-p))
          (with-current-buffer buffer
            (should (= (length opencode-pending-forms) 1))
-           (should (eq (car opencode-pending-forms) (opencode--active-entry)))
-           (should (= (plist-get (opencode--active-entry) :index) (1+ index)))))))))
+           (should (eq (car opencode-pending-forms) (plist-get opencode--active-form :entry)))
+           (should (= (plist-get (car opencode-pending-forms) :index) (1+ index)))))))))
 
 (ert-deftest opencode-test-question-resolved-while-typing ()
-  "A form answered elsewhere while a custom answer is typed is let go, without a reply or an error."
+  "A form answered elsewhere while an answer is typed closes the panel, without a reply or an error."
   (opencode-test-with-server
     (let* ((id (opencode-test-scenario "question"))
-           (buffer (opencode-test-open-empty id))
-           (messages nil))
+           (buffer (opencode-test-open-empty id)))
       (with-current-buffer buffer (opencode-form-queue (opencode-test-five-questions id)))
       (opencode-test-with-transients buffer
-        (cl-letf (((symbol-function 'read-string)
-                   (lambda (&rest _)
-                     (opencode-test-dispatch
-                      `(((type . "form.replied") (data (sessionID . ,id) (id . "frm_five")))))
-                     "late"))
-                  ((symbol-function 'message)
-                   (lambda (format &rest arguments)
-                     (when format (push (apply #'format-message format arguments) messages)))))
-          (with-current-buffer buffer (opencode-respond))
-          (opencode-test-keys "!")))
-      (should (member "The OpenCode question is no longer pending" messages))
+        (with-current-buffer buffer (opencode-respond))
+        (opencode-test-keys "4 l a t")
+        (should (member "The OpenCode question was answered elsewhere"
+                        (opencode-test-capturing-messages
+                          (opencode-test-dispatch
+                           `(((type . "form.replied") (data (sessionID . ,id) (id . "frm_five"))))))))
+        (should-not (get-buffer opencode-question-buffer-name))
+        (should (eq (window-buffer (selected-window)) buffer)))
       (should-not (opencode-test-requests-to 'post "/reply"))
       (should-not opencode--active-form)
       (with-current-buffer buffer (should-not opencode-pending-forms)))))
+
+(ert-deftest opencode-test-question-dismissed-in-panel ()
+  "C-c C-k dismisses the form, its agent told so, and gives the turn back to nobody."
+  (opencode-test-with-server
+    (let* ((id (opencode-test-scenario "question"))
+           (buffer (opencode-test-open-empty id))
+           (handed nil)
+           (opencode-handed-back-functions (list (lambda (kind) (push kind handed)))))
+      (with-current-buffer buffer (opencode-form-queue (opencode-test-five-questions id)))
+      (opencode-test-with-transients buffer
+        (with-current-buffer buffer (opencode-respond))
+        (opencode-test-keys "2 C-c C-k")
+        (should-not (get-buffer opencode-question-buffer-name)))
+      (let ((dismissal (seq-find (lambda (request)
+                                   (and (eq (plist-get request :method) 'delete)
+                                        (string-suffix-p "/form/frm_five" (plist-get request :path))))
+                                 opencode-test-requests)))
+        (should dismissal)
+        (should (equal (alist-get 'message (plist-get dismissal :query)) "dismissed")))
+      (should-not handed))))
+
+(ert-deftest opencode-test-question-field-editing ()
+  "The panel's field takes text typed, yanked and deleted; the rest of the panel stays read-only."
+  (opencode-test-with-server
+    (let* ((id (opencode-test-scenario "question"))
+           (buffer (opencode-test-open-empty id)))
+      (with-current-buffer buffer (opencode-form-queue (opencode-test-five-questions id)))
+      (opencode-test-with-transients buffer
+        (with-current-buffer buffer (opencode-respond))
+        ;; A number goes to the field's row; there, numbers and letters type.
+        (opencode-test-keys "4 a 1 DEL DEL DEL")
+        (kill-new "pasted")
+        (opencode-test-keys "C-y ! q")
+        (with-current-buffer opencode-question-buffer-name
+          (should (string-search "  4. pasted!q\n" (opencode-test-panel-text)))
+          (should-error (save-excursion (goto-char (point-min)) (insert "x")) :type 'buffer-read-only))
+        ;; Leaving the field keeps what it holds as the answer chosen.
+        (opencode-test-keys "<up>")
+        (should (equal (aref (plist-get (plist-get opencode--active-form :entry) :answers) 0)
+                       (cons (vector nil nil nil) "pasted!q")))
+        (should (string-search "  4. pasted!q ✓\n" (opencode-test-panel-text)))
+        ;; Put away, it shows again where it was.
+        (opencode-test-keys "q")
+        (should-not (get-buffer opencode-question-buffer-name))
+        (with-current-buffer buffer (opencode-respond))
+        (should (string-search "  4. pasted!q ✓\n" (opencode-test-panel-text)))))))
+
+(ert-deftest opencode-test-question-panel-window ()
+  "In a graphical frame, the panel shows below, selected and fitted, its lines drawn, and goes with its window."
+  :tags '(gui)
+  (skip-unless (display-graphic-p))
+  (let ((display (symbol-function 'display-buffer)))
+    (opencode-test-with-server
+      (let* ((id (opencode-test-scenario "question"))
+             (buffer (opencode-test-open-empty id))
+             (opencode--active-form nil))
+        (with-current-buffer buffer (opencode-form-queue (opencode-test-five-questions id)))
+        (cl-letf (((symbol-function 'display-buffer) display))
+          (save-window-excursion
+            (delete-other-windows)
+            (set-window-buffer (selected-window) buffer)
+            (let ((origin (selected-window)))
+              (unwind-protect
+                  (progn
+                    (with-current-buffer buffer (opencode-respond))
+                    (let ((window (selected-window)))
+                      (should (eq (window-buffer window) (get-buffer opencode-question-buffer-name)))
+                      (should (eq (window-parameter window 'window-side) 'bottom))
+                      ;; Fitted to the question, which it shows whole.
+                      (should (<= (window-total-height window) (/ (frame-height) 2)))
+                      (redisplay)
+                      (should (pos-visible-in-window-p
+                               (with-current-buffer (window-buffer window) (1- (point-max))) window))
+                      (with-current-buffer (window-buffer window)
+                        (should (string-search "☐ Topic 0" (format-mode-line header-line-format nil window)))
+                        (should (string-search "C-c C-k dismiss" (format-mode-line mode-line-format nil window))))
+                      (opencode-test-keys "q")
+                      (should-not (window-live-p window))
+                      (should (eq (selected-window) origin))))
+                (opencode-question-close)))))))))
 
 (ert-deftest opencode-test-permission-from-another-transient ()
   "A permission opened from another transient's suffix stays the one shown, closed once answered elsewhere."
@@ -852,7 +994,8 @@ directly, it is answered alike."
 (defmacro opencode-test-in-place (session &rest body)
   "Run BODY answering SESSION's requests in place from a list in the only window.
 The list's buffer stands for drover's; showing any buffer but a
-transient's menu fails, and so does showing a session buffer otherwise."
+transient's menu or the question panel fails, and so does showing a
+session buffer otherwise."
   (declare (indent 1) (debug t))
   `(let ((opencode-test-in-place-session ,session)
          (list (get-buffer-create " *opencode-test-list*")))
@@ -917,20 +1060,18 @@ transient's menu fails, and so does showing a session buffer otherwise."
         (should (equal scrolled (list (get-buffer-window buffer))))))))
 
 (ert-deftest opencode-test-form-in-place ()
-  "A form answered field by field in place names the session in its prompts."
+  "A form answered in place names the session first, then the form."
   (opencode-test-with-server
     (let* ((id (opencode-test-scenario "read-tools"))
-           (buffer (opencode-test-open-empty id))
-           (prompts nil))
+           (buffer (opencode-test-open-empty id)))
       (with-current-buffer buffer (opencode-form-queue (opencode-test-tool-form "call_none")))
       (opencode-test-in-place id
-        (cl-letf (((symbol-function 'completing-read)
-                   (lambda (prompt &rest _) (push prompt prompts) "Allow search via Exa")))
-          (opencode-respond-session id nil t)))
-      (should (equal prompts (list (concat (opencode-test-session-title id)
-                                           " · Allow OpenCode to search the web for up-to-date information?: "))))
+        (opencode-respond-session id nil t)
+        (should (string-prefix-p (concat (opencode-test-session-title id) "  ") (opencode-test-panel-text)))
+        (should (string-search "\nWeb Search\n\n❓ Allow OpenCode" (opencode-test-panel-text)))
+        (opencode-test-keys "2"))
       (should (equal (car (opencode-test-requests-to 'post "/form/frm_websearch/reply"))
-                     '((answer (choice . "Allow search via Exa"))))))))
+                     '((answer (choice . "disable"))))))))
 
 (defun opencode-test-edit-permission (session message call)
   "Dispatch an edit CALL of assistant MESSAGE in SESSION asking a permission; return the request's ID."
@@ -973,7 +1114,7 @@ transient's menu fails, and so does showing a session buffer otherwise."
         (should (equal (opencode--permission-description) "Edit notes.txt"))))))
 
 (ert-deftest opencode-test-question-in-place ()
-  "Questions are answered from a list to the last one, each naming the session, its buffer shown nowhere."
+  "Questions are answered from a list to the last one, the panel naming the session, its buffer shown nowhere."
   (opencode-test-with-server
     (let* ((id (opencode-test-scenario "question"))
            (buffer (opencode-test-open-empty id))
@@ -982,19 +1123,19 @@ transient's menu fails, and so does showing a session buffer otherwise."
       (opencode-test-in-place id
         (call-interactively #'opencode-test-list-transient)
         (opencode-test-keys "A")
-        (should (opencode-transient-displayed-p 'opencode-question-transient))
-        (dolist (keys '("2" "4" "1 3 C-c C-c" "! m i n e RET"))
-          (should (string-prefix-p title (opencode-test-heading-line opencode-question--heading)))
+        (should (opencode-test-panel-shown-p))
+        (dolist (keys '("2" "4" "1 3 TAB" "5 m i n e RET" "3"))
+          (should (string-prefix-p title (opencode-test-panel-text)))
           (opencode-test-keys keys))
-        (should (string-suffix-p "Question 4?" opencode-question--heading))
-        (opencode-test-keys "3"))
+        (should (string-search "Review your answers" (opencode-test-panel-text)))
+        (opencode-test-keys "RET"))
       (should (equal (car (opencode-test-requests-to 'post "/form/frm_five/reply"))
                      '((answer (q0 . "v01") (q1 . "v13") (q2 . ["v20" "v22"]) (q3 . "mine") (q4 . "v42")))))
       (with-current-buffer buffer (should-not opencode-pending-forms))
       (should-not opencode--active-form))))
 
 (ert-deftest opencode-test-question-resumed-in-place ()
-  "A question suspended in its buffer is resumed in place, then named by its session."
+  "A question put away in its buffer shows again in place where it was left, named by its session."
   (opencode-test-with-server
     (let* ((id (opencode-test-scenario "question"))
            (buffer (opencode-test-open-empty id))
@@ -1002,15 +1143,17 @@ transient's menu fails, and so does showing a session buffer otherwise."
       (with-current-buffer buffer (opencode-form-queue (opencode-test-five-questions id)))
       (opencode-test-with-transients buffer
         (with-current-buffer buffer (opencode-respond))
-        (should-not (string-prefix-p title opencode-question--heading))
-        (opencode-test-keys "C-z")
-        (should (opencode-transient-suspended-p 'opencode-question-transient)))
+        (should-not (string-prefix-p title (opencode-test-panel-text)))
+        (opencode-test-keys "1 q")
+        (should-not (get-buffer opencode-question-buffer-name))
+        (should-not opencode--active-form))
       (opencode-test-in-place id
         (opencode-respond-session id nil t)
-        (should (opencode-transient-displayed-p 'opencode-question-transient))
-        (should (string-prefix-p title opencode-question--heading))
+        (should (opencode-test-panel-shown-p))
+        (should (string-prefix-p title (opencode-test-panel-text)))
+        (should (string-search "❓ Question 1?" (opencode-test-panel-text)))
         (opencode-test-keys "1")
-        (should (= (plist-get (opencode--active-entry) :index) 1))))))
+        (should (= (plist-get (plist-get opencode--active-form :entry) :index) 2))))))
 
 (ert-deftest opencode-test-in-place-opens-in-background ()
   "A session without a buffer gets one in the background, loads its request, and is answered in place."
@@ -1648,10 +1791,10 @@ BACKGROUND runs the child in the background, as for
         (let* ((entry (car opencode-pending-forms))
                (overlay (opencode--form-block entry)))
           (should (equal (overlay-get overlay 'help-echo) "Question pending.  C-' A answers it."))
-          (should (equal (opencode-test-capturing-messages
-                           (let ((opencode-question--handled nil))
-                             (opencode--question-on-exit)))
-                         '("OpenCode question deferred; C-' A resumes it")))
+          (opencode-test-with-transients buffer
+            (opencode-respond)
+            (should (member "OpenCode question deferred; C-' A resumes it"
+                            (opencode-test-capturing-messages (opencode-test-keys "q")))))
           (let ((opencode-test-routes (cons (list 'post "/reply\\'" (lambda (_) '(:error 500 "busy")))
                                             opencode-test-routes)))
             (should (seq-some (lambda (message) (string-suffix-p "; C-' A retries" message))

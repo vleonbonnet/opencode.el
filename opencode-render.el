@@ -1075,8 +1075,10 @@ The parsers of the finished text it fontified are deleted after, see
   (unless (treesit-language-available-p language)
     (error "OpenCode sessions need the %s tree-sitter grammar" language)))
 
-(defun opencode-render-setup ()
-  "Set up Markdown display and prompt protection in this session buffer."
+(defun opencode-markdown-setup ()
+  "Set up this buffer to show its text as Markdown, as session buffers do.
+Its markup is hidden, its code blocks fontified by their languages,
+and text marked with `opencode-fontify-as' keeps the look it asks for."
   (dolist (language '(markdown markdown-inline))
     (funcall opencode-ensure-grammar-function language))
   (setq-local markdown-ts-hide-markup t
@@ -1098,7 +1100,54 @@ The parsers of the finished text it fontified are deleted after, see
   ;; Half-typed input can wrap the whole transcript in one error node.
   ;; The settings are shared between markdown buffers, so copy them first.
   (setq-local treesit-font-lock-settings (mapcar #'copy-sequence treesit-font-lock-settings))
-  (treesit-font-lock-recompute-features nil '(error))
+  (treesit-font-lock-recompute-features nil '(error)))
+
+(defun opencode-markdown-string (text)
+  "Return Markdown TEXT as session buffers show it, as a string.
+Its tables are rendered by `opencode-render-table-function', its code
+blocks fontified by their languages, and the markup they hide is left
+out.  Of its text properties, only faces, displays and tooltips stay.
+For Markdown shown outside a session buffer, as the body of a question
+in the question panel.  TEXT comes back as it is when it cannot be
+read as Markdown, a grammar missing."
+  (condition-case nil
+      (with-temp-buffer
+        (opencode-markdown-setup)
+        (insert text)
+        (opencode-render-tables-between (point-min) (point-max))
+        (font-lock-mode 1)
+        (font-lock-ensure)
+        (let ((pieces nil)
+              (position (point-min)))
+          (while (< position (point-max))
+            (let ((next (next-property-change position nil (point-max))))
+              (unless (invisible-p position)
+                (let ((piece (buffer-substring-no-properties position next))
+                      (face (get-text-property position 'face))
+                      (display (get-text-property position 'display))
+                      (help (get-text-property position 'help-echo)))
+                  (set-text-properties 0 (length piece)
+                                       (append (and face (list 'face face))
+                                               (and display (list 'display display))
+                                               (and (stringp help) (list 'help-echo help)))
+                                       piece)
+                  (push piece pieces)))
+              (setq position next)))
+          (apply #'concat (nreverse pieces))))
+    (error text)))
+
+(defun opencode-remap-markdown-headings ()
+  "Show this buffer's Markdown headings in `opencode-heading', if asked to.
+That is when `opencode-remap-headings' is set."
+  (when opencode-remap-headings
+    (dolist (face '(markdown-ts-heading-1 markdown-ts-heading-2 markdown-ts-heading-3
+                    markdown-ts-heading-4 markdown-ts-heading-5 markdown-ts-heading-6
+                    markdown-ts-setext-heading))
+      (face-remap-add-relative face 'opencode-heading))))
+
+(defun opencode-render-setup ()
+  "Set up Markdown display and prompt protection in this session buffer."
+  (opencode-markdown-setup)
   ;; Typed text inherits from the text before it, and redisplay never
   ;; fontifies hidden text, so text typed after hidden markup would stay
   ;; hidden; text typed after a kept display would take it on.
@@ -1106,11 +1155,7 @@ The parsers of the finished text it fontified are deleted after, see
               (append '((invisible . t) (display . t) (opencode-display . t))
                       text-property-default-nonsticky))
   (setq-local comint-prompt-read-only t)
-  (when opencode-remap-headings
-    (dolist (face '(markdown-ts-heading-1 markdown-ts-heading-2 markdown-ts-heading-3
-                    markdown-ts-heading-4 markdown-ts-heading-5 markdown-ts-heading-6
-                    markdown-ts-setext-heading))
-      (face-remap-add-relative face 'opencode-heading)))
+  (opencode-remap-markdown-headings)
   (opencode-undo-setup)
   (opencode-read-only-setup)
   (add-hook 'window-size-change-functions #'opencode--rerender-tables nil t))

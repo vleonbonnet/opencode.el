@@ -23,16 +23,18 @@
 ;; Permission requests and questions never take focus.  Arrival marks the
 ;; tool block that asked, in the attention face and with a question mark,
 ;; and \\[opencode-respond] answers the request at point, a suspended one,
-;; or the oldest one.  Inside either transient, C-v, M-v and the mouse
-;; wheel scroll the transcript, C-z suspends it so normal navigation
-;; works, and C-g defers it; these keys are hidden from the popup.  Each
-;; request keeps its own progress, so deferring or suspending one never
-;; blocks another.
+;; or the oldest one.  A permission is answered in a transient, where
+;; C-v, M-v and the mouse wheel scroll the transcript, C-z suspends it
+;; so normal navigation works, and C-g defers it; these keys are hidden
+;; from the popup.  A question is answered in the question panel, a
+;; window of its own, which q puts away.  Each request keeps its own
+;; progress, so deferring or suspending one never blocks another.
 ;;
 ;; `opencode-respond-session' with IN-PLACE answers a session's request
 ;; from wherever the user is, such as a session list, without showing
-;; its buffer: the transient names the session and shows a file
-;; permission's change, and the scrolling keys scroll it.
+;; its buffer: the transient or the panel names the session, the
+;; transient shows a file permission's change, and the scrolling keys
+;; scroll it.
 ;;
 ;; A subagent asks in its own session, whose buffer opens in the
 ;; background, so its parent looks busy while it actually waits.  The
@@ -71,7 +73,6 @@ Its transient then shows the session asking and the request's context,
 and leaves every window as it is: see `opencode-respond-session'.")
 
 (defvar opencode--permission-transient-state)
-(defvar opencode--active-form)
 
 (defconst opencode--transient-menu-variable
   (if (boundp 'transient-show-menu) 'transient-show-menu 'transient-show-popup)
@@ -105,8 +106,7 @@ which a user delaying menus would otherwise not see."
 (defun opencode--transient-session-buffer ()
   "Return the session buffer whose request the shown transient answers, or nil."
   (pcase (and (bound-and-true-p transient--prefix) (oref transient--prefix command))
-    ('opencode-permission-transient (plist-get opencode--permission-transient-state :buffer))
-    ('opencode-question-transient (plist-get opencode--active-form :buffer))))
+    ('opencode-permission-transient (plist-get opencode--permission-transient-state :buffer))))
 
 (defun opencode--scroll-transient-session (command &optional arg)
   "Run scroll COMMAND with ARG in a window showing the request's transcript.
