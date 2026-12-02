@@ -164,6 +164,33 @@
       (opencode-hook-finished)
       (should-not opencode--finished-editing-current))))
 
+(ert-deftest opencode-test-finished-editing-for-buffer-service ()
+  "Finished-editing functions run for their buffer's service, whatever resumes them.
+An asynchronous function ends from what it waited for, such as a
+process sentinel, which may run during a wait of another service's: the
+next function still runs for the service of the turn's buffer."
+  (let* ((remote (opencode-svc--make :name "elsewhere" :remote t :files t))
+         (buffer (generate-new-buffer " *opencode-test-session*"))
+         (services nil)
+         (opencode--finished-editing-current nil)
+         (opencode--finished-editing-queue nil)
+         (opencode-files-finished-editing-functions
+          (list (lambda (_) (push (opencode-current-service) services) :opencode-async)
+                (lambda (_) (push (opencode-current-service) services)))))
+    (unwind-protect
+        (progn
+          (with-current-buffer buffer
+            (setq opencode--buffer-service remote
+                  opencode--files-edited-this-turn '("/a"))
+            (opencode--edits-turn-ended 'succeeded))
+          (should (equal services (list remote)))
+          (opencode-with-service nil
+            (opencode-hook-finished))
+          (should (equal services (list remote remote)))
+          (should-not opencode--finished-editing-current))
+      (kill-buffer buffer)
+      (opencode--service-reset remote))))
+
 (ert-deftest opencode-test-visit-edited-file ()
   "Stale buffers are reread without asking; buffers with unsaved edits are skipped."
   (let ((file (make-temp-file "opencode-visit" nil ".txt" "one\n")))

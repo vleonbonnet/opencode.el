@@ -209,15 +209,17 @@ waits for its user."
 (defun opencode-recap--return (buffer pmark)
   "Show again where the session of BUFFER stands, unless output came since.
 PMARK is where the process mark was when the summary gave way: output
-moving it since puts the summary off again, until output stops."
+moving it since puts the summary off again, until output stops.  It is
+asked for BUFFER's service, whatever the timer runs within."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
-      (setq opencode--recap-return nil)
-      (when (get-buffer-process buffer)
-        (if (/= pmark (opencode-pmark))
-            (opencode-recap--return-later)
-          (with-demoted-errors "OpenCode summary: %S"
-            (opencode-session-summary-update)))))))
+      (opencode-with-service opencode--buffer-service
+        (setq opencode--recap-return nil)
+        (when (get-buffer-process buffer)
+          (if (/= pmark (opencode-pmark))
+              (opencode-recap--return-later)
+            (with-demoted-errors "OpenCode summary: %S"
+              (opencode-session-summary-update))))))))
 
 (defun opencode-recap-setup ()
   "Show in this session buffer where its session stands, above its input.

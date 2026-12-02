@@ -45,6 +45,29 @@ line.  A buffer of an earlier version gets them as this one loads."
       (should (eq bidi-paragraph-direction 'left-to-right))
       (should (eq bidi-inhibit-bpa t)))))
 
+(ert-deftest opencode-test-replay-slices-for-buffer-service ()
+  "A transcript's slices render for its buffer's service, whatever their timers run within.
+A timer may run during a wait of another service's, such as a request
+of a remote service's waited for while the local one's buffer catches
+up."
+  (let ((remote (opencode-svc--make :name "elsewhere" :remote t))
+        (opencode-replay-slice 1e-9))
+    (unwind-protect
+        (pcase-dolist (`(,own ,other) (list (list remote nil) (list nil remote)))
+          (let ((rendered nil)
+                (done nil))
+            (with-temp-buffer
+              (setq opencode--buffer-service own)
+              (cl-letf (((symbol-function 'opencode-replay-message)
+                         (lambda (message) (push (cons message (opencode-current-service)) rendered))))
+                (opencode-test-with-held-timers
+                  (opencode-replay-messages '(a b c) (lambda () (setq done (opencode-current-service))))
+                  (should (= (opencode-with-service other (opencode-test-run-timers)) 2)))))
+            (let ((service (or own opencode--local-service)))
+              (should (equal (reverse rendered) (list (cons 'a service) (cons 'b service) (cons 'c service))))
+              (should (eq done service)))))
+      (opencode--service-reset remote))))
+
 (ert-deftest opencode-test-replay-tools ()
   "Tool calls become collapsed summaries with their v2 names."
   (opencode-test-with-server

@@ -452,27 +452,31 @@ wrote, a formatter's output among others, is not reformatted."
   (opencode--finished-editing-start))
 
 (defun opencode--finished-editing-next ()
-  "Run the next function of the current finished-editing run."
+  "Run the next function of the current finished-editing run.
+It runs in the run's session buffer, for that buffer's service: an
+asynchronous function calls `opencode-hook-finished' from whatever it
+waited for, such as a process sentinel."
   (let* ((run opencode--finished-editing-current)
          (buffer (plist-get run :buffer)))
     (if (not (buffer-live-p buffer))
         (progn (setq opencode--finished-editing-current nil)
                (opencode--finished-editing-start))
       (with-current-buffer buffer
-        (if-let* ((function (pop (plist-get run :functions))))
-            (let ((result (condition-case err
-                              (progn (plist-put run :active function)
-                                     (opencode-without-asking
-                                       (funcall function (plist-get run :files))))
-                            (error
-                             (message "OpenCode: %s failed: %s" function (error-message-string err))
-                             nil))))
-              (unless (eq result :opencode-async)
-                (when (and (eq opencode--finished-editing-current run)
-                           (eq (plist-get run :active) function))
-                  (plist-put run :active nil)
-                  (opencode--finished-editing-next))))
-          (opencode--finished-editing-done run))))))
+        (opencode-with-service opencode--buffer-service
+          (if-let* ((function (pop (plist-get run :functions))))
+              (let ((result (condition-case err
+                                (progn (plist-put run :active function)
+                                       (opencode-without-asking
+                                         (funcall function (plist-get run :files))))
+                              (error
+                               (message "OpenCode: %s failed: %s" function (error-message-string err))
+                               nil))))
+                (unless (eq result :opencode-async)
+                  (when (and (eq opencode--finished-editing-current run)
+                             (eq (plist-get run :active) function))
+                    (plist-put run :active nil)
+                    (opencode--finished-editing-next))))
+            (opencode--finished-editing-done run)))))))
 
 (defun opencode--edits-turn-ended (outcome)
   "Run the finished-editing functions over the files a turn with OUTCOME edited.

@@ -2044,23 +2044,25 @@ DEADLINE nil renders them all."
 (defun opencode-replay-messages (messages &optional then)
   "Render MESSAGES, the projected transcript or its end, oldest first; call THEN.
 They are rendered `opencode-replay-slice' seconds at a time, the rest
-from a timer.  Erasing or cutting the transcript meanwhile stops them,
-and THEN is not called.  While a transcript is written whole (see
-`opencode--pinned'), its windows show its start between slices."
+from a timer, for the buffer's service whatever the timer runs within.
+Erasing or cutting the transcript meanwhile stops them, and THEN is not
+called.  While a transcript is written whole (see `opencode--pinned'),
+its windows show its start between slices."
   (let ((buffer (current-buffer))
         (generation opencode--render-generation))
     (cl-labels ((slice (messages)
                   (when (buffer-live-p buffer)
                     (with-current-buffer buffer
-                      (when (= generation opencode--render-generation)
-                        (let ((left (opencode--replay-slice
-                                     messages
-                                     (and opencode-replay-slice
-                                          (+ (float-time) opencode-replay-slice)))))
-                          (if (not left)
-                              (when then (funcall then))
-                            (when opencode--pinned (opencode--pin-viewport))
-                            (run-at-time 0 nil #'slice left))))))))
+                      (opencode-with-service opencode--buffer-service
+                        (when (= generation opencode--render-generation)
+                          (let ((left (opencode--replay-slice
+                                       messages
+                                       (and opencode-replay-slice
+                                            (+ (float-time) opencode-replay-slice)))))
+                            (if (not left)
+                                (when then (funcall then))
+                              (when opencode--pinned (opencode--pin-viewport))
+                              (run-at-time 0 nil #'slice left)))))))))
       (slice messages))))
 
 (defun opencode--pin-viewport (&optional end)

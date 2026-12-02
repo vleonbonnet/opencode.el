@@ -474,6 +474,31 @@ shows; `rest' is bound to the events left."
           (should (opencode-test-recap-waiting-p))
           (should (< (opencode-test-find "More output") (opencode-test-find "Waiting for approval."))))))))
 
+(ert-deftest opencode-test-recap-return-for-buffer-service ()
+  "The summary that gave way is asked again for its buffer's service, whatever its timer runs within.
+A timer may run during a wait of another service's, such as a request
+of a remote service's."
+  (opencode-test-with-server
+    (opencode-test-with-recap "Waiting for approval."
+      (let* ((remote (opencode-svc--make :name "elsewhere" :remote t))
+             (services nil)
+             (summary opencode-session-summary-function)
+             (opencode-session-summary-function
+              (lambda () (push (opencode-current-service) services) (funcall summary))))
+        (unwind-protect
+            (opencode-test-recap-waiting "permission" "permission.asked"
+              (opencode-output-notice "Still running")
+              (should-not (opencode-session-summary-string))
+              ;; The first run finds the output written since it was armed.
+              (should (opencode-test-recap-return))
+              (should-not (opencode-session-summary-string))
+              (setq services nil)
+              (opencode-with-service remote
+                (should (opencode-test-recap-return)))
+              (should (opencode-test-recap-waiting-p))
+              (should (equal services (list opencode--local-service))))
+          (opencode--service-reset remote))))))
+
 (ert-deftest opencode-test-recap-quoted-while-waiting ()
   "RET on the summary of a waiting session gives its line, as on the transcript."
   (opencode-test-with-server
