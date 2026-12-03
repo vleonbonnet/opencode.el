@@ -74,7 +74,7 @@ JOBS ?= $(shell n=$$(getconf _NPROCESSORS_ONLN 2> /dev/null || echo 4); [ "$$n" 
 TIMEOUT ?= 600
 RSS_LIMIT ?= 2097152
 TEST_CACHE ?= $(patsubst %/,%,$(or $(TMPDIR),$(TEMP),/tmp))/opencode-el-tests
-TEST_SHARDS = opencode-lifecycle-test:3 opencode-connection-test:3 opencode-transport-test:2 opencode-services-test:2
+TEST_SHARDS = opencode-desktop-test:2 opencode-lifecycle-test:3 opencode-connection-test:3 opencode-transport-test:2 opencode-services-test:2
 shards = $(or $(word 2,$(subst :, ,$(filter $(1):%,$(TEST_SHARDS)))),1)
 SHARDED = $(foreach shard,$(TEST_SHARDS),test/$(word 1,$(subst :, ,$(shard))).el)
 TEST_JOBS = $(foreach test,$(filter $(TESTS),$(SHARDED)) $(filter-out $(SHARDED),$(TESTS)),\
