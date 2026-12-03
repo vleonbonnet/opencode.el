@@ -28,6 +28,9 @@
 ;; a restore that failed, because the service was unavailable or the
 ;; session was deleted, keeps the session in the next desktop; `g' in it
 ;; tries again.  Late answers to an abandoned attempt are ignored.
+;; Once the service is ready, the saved buffers restore one at a time,
+;; those shown in a window first, each given its time only once its
+;; turn begins; `g' restores at once, beside them.
 
 ;;; Code:
 
@@ -42,9 +45,20 @@
 
 (defcustom opencode-desktop-restore-timeout 60
   "Seconds a session buffer may take to restore before it reports failure.
-They count from the moment the service is ready."
+They count from the moment its restore begins: once the service is
+ready, the saved buffers restore one at a time, and waiting for the
+others counts for nothing."
   :type 'natnum
   :group 'opencode)
+
+(opencode-defvar-service opencode--desktop-queue nil
+  "Placeholders waiting for their turn to restore, oldest first.")
+
+(opencode-defvar-service opencode--desktop-restoring nil
+  "The placeholder whose turn to restore it is, or nil.")
+
+(opencode-defvar-service opencode--desktop-next-timer nil
+  "Timer beginning the next queued restore, or nil.")
 
 (defvar-local opencode--desktop-data nil
   "Saved desktop entry of this buffer while it is being restored.")
@@ -104,7 +118,52 @@ Such a buffer opens through its host's peer, not from a desktop."
   (when (timerp opencode--desktop-timer)
     (cancel-timer opencode--desktop-timer))
   (setq opencode--desktop-timer nil
-        opencode--desktop-attempt nil))
+        opencode--desktop-attempt nil)
+  (opencode--desktop-leave-queue))
+
+(defun opencode--desktop-leave-queue ()
+  "Take this buffer out of the restore queue, letting the next one begin.
+The next one begins from a timer, never within the hook or callback
+ending this buffer's attempt."
+  (opencode-with-service nil
+    (let ((buffer (current-buffer)))
+      (setf (opencode-sv opencode--desktop-queue) (delq buffer (opencode-sv opencode--desktop-queue)))
+      (when (eq buffer (opencode-sv opencode--desktop-restoring))
+        (setf (opencode-sv opencode--desktop-restoring) nil)
+        (when (and (opencode-sv opencode--desktop-queue)
+                   (not (timerp (opencode-sv opencode--desktop-next-timer))))
+          (setf (opencode-sv opencode--desktop-next-timer)
+                (run-at-time 0 nil #'opencode--desktop-next)))))))
+
+(defun opencode--desktop-waiting-p (buffer)
+  "Return non-nil when BUFFER is a placeholder still waiting to restore."
+  (and (buffer-live-p buffer) (buffer-local-value 'opencode--desktop-attempt buffer)))
+
+(defun opencode--desktop-enqueue ()
+  "Queue this placeholder's restore after the others, beginning it if none runs."
+  (opencode-with-service nil
+    (let ((buffer (current-buffer)))
+      (unless (memq buffer (opencode-sv opencode--desktop-queue))
+        (setf (opencode-sv opencode--desktop-queue)
+              (append (opencode-sv opencode--desktop-queue) (list buffer))))
+      (opencode--desktop-notice "Waiting for the saved sessions before it to restore…")
+      (unless (timerp (opencode-sv opencode--desktop-next-timer))
+        (opencode--desktop-next)))))
+
+(defun opencode--desktop-next ()
+  "Begin the next queued restore, unless one runs.
+A placeholder shown in a window goes first: the user is looking at it."
+  (opencode-with-service nil
+    (setf (opencode-sv opencode--desktop-next-timer) nil)
+    (unless (opencode--desktop-waiting-p (opencode-sv opencode--desktop-restoring))
+      (let* ((queue (seq-filter #'opencode--desktop-waiting-p (opencode-sv opencode--desktop-queue)))
+             (next (or (seq-find (lambda (buffer) (get-buffer-window buffer 'visible)) queue)
+                       (car queue))))
+        (setf (opencode-sv opencode--desktop-queue) (delq next queue)
+              (opencode-sv opencode--desktop-restoring) next)
+        (when next
+          (with-current-buffer next
+            (opencode--desktop-begin opencode--desktop-attempt)))))))
 
 (defun opencode--desktop-fail (text)
   "Turn this buffer back into a placeholder reporting TEXT."
@@ -128,24 +187,34 @@ BODY runs only while ATTEMPT is the buffer's restore attempt in progress."
              (when (and ,attempt (eq ,attempt opencode--desktop-attempt))
                ,@body)))))))
 
-(defun opencode-desktop-retry ()
-  "Restore this saved session buffer in place, without displaying it."
-  (interactive)
+(defun opencode-desktop-retry (&optional now)
+  "Restore this saved session buffer in place, without displaying it.
+Once the service is ready, it waits for its turn behind the other saved
+buffers restoring, unless NOW, as interactively: it then begins at once,
+beside them."
+  (interactive (list t))
   (unless opencode--desktop-data (user-error "No saved session in this buffer"))
   (opencode--desktop-stop)
   (let ((attempt (setq opencode--desktop-attempt (make-symbol "attempt"))))
     (opencode--desktop-notice "Waiting for the OpenCode service…")
-    (opencode-events-connect)
-    ;; The service's start and import have deadlines of their own.
-    (opencode-service-ensure
-     (opencode--desktop-current attempt (_connection)
-       (setq opencode--desktop-timer
-             (run-at-time opencode-desktop-restore-timeout nil
-                          (opencode--desktop-current attempt ()
-                            (opencode--desktop-fail "Timed out restoring the session"))))
-       (opencode--desktop-notice "Restoring the OpenCode session…")
-       (opencode--desktop-fetch attempt))
-     (opencode--desktop-current attempt (text) (opencode--desktop-fail text)))))
+    (opencode-with-service nil
+      (opencode-events-connect)
+      ;; The service's start and import have deadlines of their own.
+      (opencode-service-ensure
+       (opencode--desktop-current attempt (_connection)
+         (if now
+             (opencode-with-service nil (opencode--desktop-begin attempt))
+           (opencode--desktop-enqueue)))
+       (opencode--desktop-current attempt (text) (opencode--desktop-fail text))))))
+
+(defun opencode--desktop-begin (attempt)
+  "Restore this buffer for ATTEMPT, its deadline counting from now."
+  (setq opencode--desktop-timer
+        (run-at-time opencode-desktop-restore-timeout nil
+                     (opencode--desktop-current attempt ()
+                       (opencode--desktop-fail "Timed out restoring the session"))))
+  (opencode--desktop-notice "Restoring the OpenCode session…")
+  (opencode--desktop-fetch attempt))
 
 (defun opencode--desktop-fetch (attempt)
   "Fetch this buffer's saved session for ATTEMPT and fill the buffer with it."

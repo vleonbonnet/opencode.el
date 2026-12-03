@@ -9,26 +9,38 @@
 
 ;;; Code:
 
-(require 'opencode-test-helpers)
+(require 'opencode-test-server)
 (require 'desktop)
 
 (defvar opencode-test-service-callbacks nil
   "(CALLBACK . ERRBACK) pairs waiting for the service, newest first.")
 
+(defmacro opencode-test-with-desktop-queue (&rest body)
+  "Run BODY with a restore queue of its own, emptied afterwards.
+BODY may push the placeholders it makes on `placeholders', which are
+killed afterwards."
+  (declare (indent 0) (debug t))
+  `(let ((opencode--desktop-queue nil)
+         (opencode--desktop-restoring nil)
+         (opencode--desktop-next-timer nil)
+         (placeholders nil))
+     (unwind-protect (progn ,@body)
+       (dolist (buffer placeholders)
+         (when (buffer-live-p buffer)
+           (with-current-buffer buffer (opencode--desktop-stop))
+           (kill-buffer buffer)))
+       (when (timerp opencode--desktop-next-timer)
+         (cancel-timer opencode--desktop-next-timer)))))
+
 (defmacro opencode-test-with-desktop (&rest body)
   "Run BODY with the recorded sessions served and the service held until answered."
   (declare (indent 0) (debug t))
   `(opencode-test-with-server
-     (let ((opencode-test-service-callbacks nil)
-           (placeholders nil))
+     (let ((opencode-test-service-callbacks nil))
        (cl-letf (((symbol-function 'opencode-service-ensure)
                   (lambda (callback &optional errback)
                     (push (cons callback errback) opencode-test-service-callbacks))))
-         (unwind-protect (progn ,@body)
-           (dolist (buffer placeholders)
-             (when (buffer-live-p buffer)
-               (with-current-buffer buffer (opencode--desktop-stop))
-               (kill-buffer buffer))))))))
+         (opencode-test-with-desktop-queue ,@body)))))
 
 (defun opencode-test-service-ready ()
   "Answer every waiting service request as ready."
@@ -245,6 +257,198 @@ it restores from."
       (should (eq (buffer-local-value 'major-mode buffer) 'opencode-desktop-pending-mode))
       (opencode-test-service-ready)
       (should (eq (buffer-local-value 'major-mode buffer) 'opencode-session-mode)))))
+
+;;;; Many restores, over sockets
+
+;; The desktop restores every saved session buffer at once, and Emacs
+;; fills them on its one thread.  These tests stand for that with the
+;; fake service of `opencode-test-server.el' answering one session's
+;; info at a time, each answer DELAY seconds after the previous one, so
+;; that restores begun together wait for each other.
+
+(defconst opencode-test-desktop-delay 0.2
+  "Seconds the fake service takes to answer each session's info.")
+
+(defvar opencode-test-desktop-stalling nil
+  "Non-nil while the stalled session's info is never answered.
+Once the test ends, the request sent again when its connection closes
+is answered, so that nothing is left in flight for the next test.")
+
+(defun opencode-test-desktop-ids (count)
+  "Return COUNT session IDs of the restore tests."
+  (mapcar (lambda (n) (format "ses_queue%d" n)) (number-sequence 1 count)))
+
+(defun opencode-test-desktop-info (id)
+  "Return the info of session ID of the restore tests."
+  `((id . ,id) (title . ,id) (agent . "build")
+    (time (created . 1792531215759) (updated . 1792531215759))
+    (location (directory . ,(directory-file-name opencode-test-workspace)))))
+
+(defun opencode-test-desktop-routes (ids &optional stalled)
+  "Return routes serving sessions IDS, their infos one at a time.
+Each info is answered `opencode-test-desktop-delay' seconds after the
+previous one; that of STALLED, an ID, never while
+`opencode-test-desktop-stalling'."
+  (let ((free-at (list 0.0)))
+    (append
+     (mapcan
+      (lambda (id)
+        (list (cons (concat "/api/session/" id)
+                    (lambda (request)
+                      (unless (and (equal id stalled) opencode-test-desktop-stalling)
+                        (let ((at (+ (max (float-time) (car free-at)) opencode-test-desktop-delay)))
+                          (setcar free-at at)
+                          (run-at-time (- at (float-time)) nil
+                                       #'opencode-test--respond (plist-get request :connection) 200
+                                       (json-serialize `((data . ,(opencode-test-desktop-info id)))))))
+                      '(hang)))
+              (cons (concat "/api/session/" id "/message")
+                    (lambda (_) '(200 . ((data . [])))))
+              (cons (concat "/api/session/" id "/permission")
+                    (lambda (_) '(200 . ((data . [])))))
+              (cons (concat "/api/session/" id "/form")
+                    (lambda (_) '(200 . ((data . [])))))))
+      ids)
+     ;; The registry holds them all, so that it fetches none of them.
+     (list (cons "/api/session"
+                 (lambda (_) `(200 . ((data . ,(vconcat (mapcar #'opencode-test-desktop-info ids)))))))
+           (cons "/api/session/active" (lambda (_) '(200 . ((data . nil))))))
+     (mapcar (lambda (path) (cons path (lambda (_) '(200 . ((data . []))))))
+             (list "/api/agent" "/api/model" "/api/provider" "/api/command")))))
+
+(defmacro opencode-test-with-desktop-service (routes &rest body)
+  "Run BODY with the fake service serving ROUTES and a restore queue of its own."
+  (declare (indent 1) (debug t))
+  `(let ((opencode-test-desktop-stalling t))
+     (opencode-test-with-service
+       (setf (opencode-test-service-routes opencode-test-service) ,routes)
+       (opencode-test-with-fresh-catalogs
+         (let ((opencode-session-buffers (make-hash-table :test #'equal))
+               (opencode-notify-os-function #'ignore))
+           (cl-letf (((symbol-function 'display-buffer) (lambda (&rest _) (ert-fail "Unexpected display"))))
+             (unwind-protect (opencode-test-with-desktop-queue ,@body)
+               (setq opencode-test-desktop-stalling nil))))))))
+
+(defun opencode-test-desktop-restore-all (ids)
+  "Restore the buffers of sessions IDS as the desktop does; return them."
+  (mapcar (lambda (id) (opencode-desktop-restore nil (concat "*OpenCode: " id "*")
+                                                 (opencode-test-desktop-entry id)))
+          ids))
+
+(defun opencode-test-desktop-restored-p (buffer)
+  "Return non-nil when BUFFER was restored as its session's buffer."
+  (and (buffer-live-p buffer)
+       (eq (buffer-local-value 'major-mode buffer) 'opencode-session-mode)
+       (not (buffer-local-value 'opencode--desktop-data buffer))))
+
+(defun opencode-test-desktop-timed-out-p (buffer)
+  "Return non-nil when BUFFER is a placeholder that timed out."
+  (and (buffer-live-p buffer)
+       (eq (buffer-local-value 'major-mode buffer) 'opencode-desktop-pending-mode)
+       (with-current-buffer buffer
+         (string-match-p "Timed out restoring the session" (buffer-string)))))
+
+(defun opencode-test-desktop-settled-p (buffers)
+  "Return non-nil once none of BUFFERS is waiting or restoring."
+  (seq-every-p (lambda (buffer)
+                 (not (and (buffer-live-p buffer) (buffer-local-value 'opencode--desktop-attempt buffer))))
+               buffers))
+
+(defun opencode-test-desktop-info-order (ids)
+  "Return the IDS whose info the fake service was asked, in the order first asked."
+  (seq-uniq
+   (seq-keep (lambda (request)
+               (let ((path (car (split-string (plist-get request :path) "?"))))
+                 (seq-find (lambda (id) (equal path (concat "/api/session/" id))) ids)))
+             (reverse (opencode-test-service-requests opencode-test-service)))))
+
+(ert-deftest opencode-test-desktop-many-restores-wait-their-turn ()
+  "Buffers waiting for earlier ones to restore do not time out.
+Eight restores of 0.2 s each take 1.6 s, past a deadline of 0.7 s
+that each of them alone meets."
+  (opencode-test-with-desktop-service (opencode-test-desktop-routes (opencode-test-desktop-ids 8))
+    (let* ((opencode-desktop-restore-timeout 0.7)
+           (buffers (opencode-test-desktop-restore-all (opencode-test-desktop-ids 8))))
+      (setq placeholders buffers)
+      (opencode-test-wait-for (lambda () (opencode-test-desktop-settled-p buffers)) 20)
+      (should-not (seq-filter #'opencode-test-desktop-timed-out-p buffers))
+      (should (seq-every-p #'opencode-test-desktop-restored-p buffers))
+      ;; One at a time, in the desktop's order.
+      (should (equal (opencode-test-desktop-info-order (opencode-test-desktop-ids 8))
+                     (opencode-test-desktop-ids 8)))
+      (should-not opencode--desktop-queue)
+      (should-not opencode--desktop-restoring))))
+
+(ert-deftest opencode-test-desktop-stalled-restore-times-out ()
+  "A restore that stalls times out, and the buffers after it then restore."
+  (let ((ids (opencode-test-desktop-ids 5)))
+    (opencode-test-with-desktop-service (opencode-test-desktop-routes ids (nth 1 ids))
+      (let* ((opencode-desktop-restore-timeout 0.7)
+             (buffers (opencode-test-desktop-restore-all ids)))
+        (setq placeholders buffers)
+        (opencode-test-wait-for (lambda () (opencode-test-desktop-settled-p buffers)) 20)
+        (should (opencode-test-desktop-timed-out-p (nth 1 buffers)))
+        (dolist (buffer (cons (car buffers) (nthcdr 2 buffers)))
+          (should (opencode-test-desktop-restored-p buffer)))))))
+
+(ert-deftest opencode-test-desktop-manual-retry-beside-queue ()
+  "Retrying a queued placeholder by hand restores it at once, beside the queue.
+It then leaves the queue: the queue's turn never restores it again."
+  (let ((ids (opencode-test-desktop-ids 3)))
+    (opencode-test-with-desktop-service (opencode-test-desktop-routes ids (car ids))
+      (let* ((opencode-desktop-restore-timeout 1.5)
+             (buffers (opencode-test-desktop-restore-all ids))
+             (start (float-time)))
+        (setq placeholders buffers)
+        (opencode-test-wait-for (lambda () (opencode-test-requests-on (concat "/api/session/" (car ids)))))
+        (with-current-buffer (nth 2 buffers)
+          (should (string-match-p "before it to restore" (buffer-string)))
+          (call-interactively #'opencode-desktop-retry))
+        (should-not (memq (nth 2 buffers) opencode--desktop-queue))
+        (opencode-test-wait-for (lambda () (opencode-test-desktop-restored-p (nth 2 buffers))))
+        ;; Well before the stalled restore ahead of it times out.
+        (should (< (- (float-time) start) 1))
+        (should (memq (nth 1 buffers) opencode--desktop-queue))
+        (should (eq opencode--desktop-restoring (car buffers)))
+        (opencode-test-wait-for (lambda () (opencode-test-desktop-settled-p buffers)) 20)
+        (should (opencode-test-desktop-timed-out-p (car buffers)))
+        (should (opencode-test-desktop-restored-p (nth 1 buffers)))
+        (should (length= (opencode-test-requests-on (concat "/api/session/" (nth 2 ids))) 1))
+        ;; Retrying the one that timed out restores it too.
+        (setf (opencode-test-service-routes opencode-test-service) (opencode-test-desktop-routes ids))
+        (with-current-buffer (car buffers) (call-interactively #'opencode-desktop-retry))
+        (opencode-test-wait-for (lambda () (opencode-test-desktop-restored-p (car buffers))))))))
+
+(ert-deftest opencode-test-desktop-killed-placeholders-leave-queue ()
+  "Killing placeholders, the restoring one or queued ones, does not stall the others.
+The one restoring stalls, and the others restore within their deadline."
+  (let ((ids (opencode-test-desktop-ids 6)))
+    (opencode-test-with-desktop-service (opencode-test-desktop-routes ids (car ids))
+      (let* ((opencode-desktop-restore-timeout 0.7)
+             (buffers (opencode-test-desktop-restore-all ids)))
+        (setq placeholders buffers)
+        (opencode-test-wait-for (lambda () (opencode-test-requests-on (concat "/api/session/" (car ids)))))
+        (kill-buffer (nth 2 buffers))
+        (kill-buffer (car buffers))
+        (should-not (memq (nth 2 buffers) opencode--desktop-queue))
+        (opencode-test-wait-for (lambda () (opencode-test-desktop-settled-p buffers)) 20)
+        (dolist (buffer (list (nth 1 buffers) (nth 3 buffers) (nth 4 buffers) (nth 5 buffers)))
+          (should (opencode-test-desktop-restored-p buffer)))
+        (should-not (opencode-test-requests-on (concat "/api/session/" (nth 2 ids))))
+        (should-not opencode--desktop-queue)))))
+
+(ert-deftest opencode-test-desktop-shown-placeholder-first ()
+  "A placeholder shown in a window restores before those queued ahead of it."
+  (let ((ids (opencode-test-desktop-ids 4)))
+    (opencode-test-with-desktop-service (opencode-test-desktop-routes ids)
+      (save-window-excursion
+        (let ((buffers (opencode-test-desktop-restore-all ids)))
+          (setq placeholders buffers)
+          (set-window-buffer (selected-window) (nth 3 buffers))
+          (opencode-test-wait-for (lambda () (opencode-test-desktop-settled-p buffers)) 20)
+          (should (seq-every-p #'opencode-test-desktop-restored-p buffers))
+          (should (equal (opencode-test-desktop-info-order ids)
+                         (list (nth 0 ids) (nth 3 ids) (nth 1 ids) (nth 2 ids)))))))))
 
 (provide 'opencode-desktop-test)
 ;;; opencode-desktop-test.el ends here
