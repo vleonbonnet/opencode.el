@@ -2305,7 +2305,10 @@ watermark serving every caller."
                         ("ses_b"
                          ((type . "user") (time (created . 30)) (text . "Next step"))
                          ((type . "assistant") (time (created . 20))
-                          (content ((type . "text") (text . "A former turn's reply")))))))
+                          (content ((type . "text") (text . "A former turn's reply")))))
+                        ("ses_c"
+                         ((type . "user") (time (created . 30)) (text . "Review the changes of HEAD.")
+                          (metadata (emacsCommandID . "cmd_1") (emacsCommand . "/review HEAD"))))))
     (let ((opencode-test-routes
            (cons (list 'get "\\`/api/session/\\(ses_[A-Za-z0-9_]+\\)/diff\\'"
                        (lambda (request)
@@ -2317,15 +2320,21 @@ watermark serving every caller."
                            '(:error 500 "Snapshots unavailable"))))
                  opencode-test-routes))
           (results nil))
-      (dolist (id '("ses_a" "ses_b"))
+      (dolist (id '("ses_a" "ses_b" "ses_c"))
         (opencode-session-last-turn id (lambda (turn) (push (cons id turn) results))))
       (should (equal (alist-get "ses_a" results nil nil #'equal)
-                     '(:prompt "Fix the build" :reply "All done." :error "Quota exceeded"
-                       :changes (("a.el" 10 2) ("b/c.el" 3 0)) :first-prompt "Fix the build")))
+                     '(:prompt "Fix the build" :command nil :reply "All done." :error "Quota exceeded"
+                               :changes (("a.el" 10 2) ("b/c.el" 3 0)) :first-prompt "Fix the build")))
       ;; A reply older than the prompt is a former turn's; the files
       ;; changed, unavailable, are unknown.
       (should (equal (alist-get "ses_b" results nil nil #'equal)
-                     '(:prompt "Next step" :reply nil :error nil :changes nil :first-prompt "Next step")))
+                     '(:prompt "Next step" :command nil :reply nil :error nil :changes nil
+                               :first-prompt "Next step")))
+      ;; A prompt a command made tells the command line, and what it
+      ;; expanded to.
+      (let ((turn (alist-get "ses_c" results nil nil #'equal)))
+        (should (equal (plist-get turn :command) "/review HEAD"))
+        (should (equal (plist-get turn :prompt) "Review the changes of HEAD.")))
       ;; Without context: only the counts are read.
       (let ((diff (seq-find (lambda (request) (equal (plist-get request :path) "/api/session/ses_a/diff"))
                             opencode-test-requests)))

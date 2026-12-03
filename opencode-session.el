@@ -4585,6 +4585,10 @@ there is no reply or the request fails."
 The turn is that of the newest user message.  The plist holds:
 
  :prompt        The text of that message.
+ :command       The command line that message was sent as, such as
+                \"/review HEAD\", when a command made it: its text is
+                then what the command expanded to (see
+                `opencode-prompt-command').
  :reply         The text of the newest assistant message with text since
                 it, whole: what the agent said last.
  :error         The message of the error the turn's newest assistant
@@ -4662,6 +4666,7 @@ the descriptions of the requests that failed, newest first."
                     (and (stringp text) (not (string-blank-p text)) (string-trim text)))))
         (let ((error (alist-get 'error (in-turn newest))))
           (list :prompt (text prompt)
+                :command (opencode-prompt-command prompt)
                 :reply (opencode--reply-text (in-turn reply))
                 :error (let ((message (alist-get 'message error)))
                          (and (stringp message) (not (string-empty-p message)) message))
