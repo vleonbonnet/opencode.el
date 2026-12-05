@@ -722,6 +722,124 @@ applies, else the model chosen last; one the catalog lacks is skipped."
                           (list (opencode-project-key aegis) (opencode-project-key drover)))))
        (delete-directory root t)))))
 
+(ert-deftest opencode-test-last-pick-served-elsewhere ()
+  "A pick the catalog lacks gives way to the same model elsewhere, else to an older pick.
+The providers chosen last serve it first, with the pick's variant when
+they offer it.  The picks stay, to apply again once the catalog lists
+them; before it is fetched, nothing proves them unavailable."
+  (opencode-test-with-server
+    (let* ((root (file-name-as-directory (make-temp-file "opencode-projects-" t)))
+           (secateur (file-name-as-directory (expand-file-name "secateur" root)))
+           (drover (file-name-as-directory (expand-file-name "drover" root)))
+           (other (file-name-as-directory (expand-file-name "other" root)))
+           (opencode--project-keys (make-hash-table :test #'equal))
+           (opencode-last-model nil)
+           (opencode-model-identity-function
+            (lambda (model) (string-replace "." "-" (alist-get 'id model))))
+           (opencode-test-routes
+            (cons (list 'get "\\`/api/model\\'" (lambda (_) `((data . ,(vconcat opencode-test-shared-models)))))
+                  opencode-test-routes))
+           (gone '((id . "claude-opus-5-5") (providerID . "secateur-gateway-anthropic") (variant . "high")))
+           (older '((id . "gpt-6-sol") (providerID . "github-copilot")))
+           (unserved '((id . "claude-mythos-5") (providerID . "secateur-gateway-anthropic"))))
+      (unwind-protect
+          (progn
+            (dolist (directory (list secateur drover other))
+              (make-directory directory t)
+              (opencode-catalog-fetch 'model #'ignore directory))
+            (opencode-record-pick older other)
+            (opencode-record-pick gone secateur)
+            ;; Copilot, chosen in another project, serves the model, at the effort chosen.
+            (should (equal (opencode--resolve-last-pick secateur)
+                           (list :wanted gone
+                                 :model '((id . "claude-opus-5.5") (providerID . "github-copilot")
+                                          (variant . "high")))))
+            ;; The ProdSec gateway, chosen since, comes first.
+            (opencode-record-pick '((id . "glm-6") (providerID . "prodsec-gateway")) drover)
+            (should (equal (opencode--resolve-last-pick secateur)
+                           (list :wanted gone
+                                 :model '((id . "claude-opus-5-5") (providerID . "prodsec-gateway")
+                                          (variant . "high")))))
+            ;; A model nobody serves: the newest pick the catalog lists.
+            (opencode-record-pick unserved secateur)
+            (should (equal (opencode--resolve-last-pick secateur) (list :wanted unserved :model older)))
+            (should (equal (opencode-last-pick secateur) older))
+            (should (equal opencode-last-model unserved))
+            (should (equal (mapcar #'cdr opencode-project-picks)
+                           (list unserved '((id . "glm-6") (providerID . "prodsec-gateway")) older)))
+            ;; Before the catalog is fetched, the pick applies.
+            (clrhash opencode--catalogs)
+            (should (equal (opencode--resolve-last-pick secateur) (list :wanted unserved :model unserved)))
+            ;; No model ever chosen: the service decides, as it always did.
+            (let ((opencode-last-model nil)
+                  (opencode-project-picks nil))
+              (should (equal (opencode--resolve-last-pick secateur) '(:wanted nil :model nil)))))
+        (delete-directory root t)))))
+
+(ert-deftest opencode-test-create-tells-fallback ()
+  "A session not running the model chosen last tells which model it runs instead.
+The echo area says so, and the buffer keeps the note.  The model the
+service chooses is named as the service names its default.  A session
+on the model chosen last, a model given or an agent's pin tells
+nothing."
+  (opencode-test-with-server
+    (let* ((info (alist-get 'data (opencode-test-fixture
+                                   (format "session-%s.json" (opencode-test-scenario "text")))))
+           (gone '((id . "claude-opus-5-5") (providerID . "secateur-gateway-anthropic") (variant . "high")))
+           (opencode-last-model gone)
+           (opencode-model-identity-function
+            (lambda (model) (string-replace "." "-" (alist-get 'id model))))
+           (copilot '((id . "claude-opus-5.5") (providerID . "github-copilot") (name . "Claude Opus 5.5")
+                      (variants . [((id . "high")) ((id . "max"))])))
+           (pickle '((id . "big-pickle") (providerID . "opencode") (name . "Big Pickle")))
+           (catalog (list copilot pickle))
+           (opencode-test-routes
+            (append (list (list 'post "\\`/api/session\\'" (lambda (_) `((data . ,info))))
+                          (list 'get "\\`/api/model\\'" (lambda (_) `((data . ,(vconcat catalog)))))
+                          (list 'get "\\`/api/model/default\\'" (lambda (_) `((data . ,pickle))))
+                          (list 'get "\\`/api/provider\\'"
+                                (lambda (_) '((data . [((id . "github-copilot") (name . "GitHub Copilot"))
+                                                       ((id . "opencode") (name . "OpenCode"))])))))
+                    (opencode-test-agent-routes)))
+           (where (abbreviate-file-name (opencode-normalize-directory opencode-test-workspace)))
+           (messages nil)
+           (note nil))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format &rest arguments)
+                   (when format (push (apply #'format-message format arguments) messages))
+                   nil)))
+        (cl-flet ((created-model (&rest arguments)
+                    (setq opencode-test-requests nil messages nil note nil)
+                    (clrhash opencode--catalogs)
+                    (apply #'opencode-session-create :directory opencode-test-workspace :no-display t
+                           :callback (lambda (_) (setq note opencode-session-start-note))
+                           arguments)
+                    (kill-buffer (gethash (alist-get 'id info) opencode-session-buffers))
+                    (alist-get 'model (car (opencode-test-requests-to 'post "/api/session")))))
+          (should (equal (created-model :agent "review")
+                         '((id . "claude-opus-5.5") (providerID . "github-copilot") (variant . "high"))))
+          (should (equal note (format "claude-opus-5-5 (high) by secateur-gateway-anthropic, the model chosen last, is not available in %s: the session runs Claude Opus 5.5 (high) by GitHub Copilot"
+                                      where)))
+          (should (equal messages (list (concat "OpenCode: " note))))
+          ;; Nothing chosen lately is available: the service's default runs.
+          (setq catalog (list pickle))
+          (should-not (created-model :agent "review"))
+          (should (equal note (format "claude-opus-5-5 (high) by secateur-gateway-anthropic, the model chosen last, is not available in %s, nor is any model chosen lately: the session runs the service's default, Big Pickle by OpenCode"
+                                      where)))
+          (should (equal messages (list (concat "OpenCode: " note))))
+          ;; An agent's pin, or a model given, is no fallback.
+          (should (equal (created-model :agent "plan") opencode-test-pinned-model))
+          (should-not note)
+          (should (equal (created-model :agent "review" :pick nil
+                                        :model '((id . "claude-opus-5.5") (providerID . "github-copilot")))
+                         '((id . "claude-opus-5.5") (providerID . "github-copilot"))))
+          (should-not messages)
+          ;; The model chosen last, available.
+          (setq opencode-last-model '((id . "big-pickle") (providerID . "opencode")))
+          (should (equal (created-model :agent "review") opencode-last-model))
+          (should-not note)
+          (should-not messages))))))
+
 (ert-deftest opencode-test-create-records-project-pick ()
   "A session created on a model makes it its project's pick, unless told not to choose it."
   (opencode-test-with-server
