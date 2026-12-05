@@ -65,13 +65,6 @@ DELIVERY defaults to steer; PAYLOAD adds to the item's payload."
       (opencode-test-turn session "started"))
     buffer))
 
-(defun opencode-test-type-and-send (text &optional queue)
-  "Type TEXT at the input and send it, queued after the turn with QUEUE."
-  (goto-char (point-max))
-  (insert text)
-  (if queue (opencode-queue-input) (opencode-send-input))
-  (opencode-test-sent-id))
-
 (defun opencode-test-cancel-routes (session &rest options)
   "Return the default routes with withdrawal answered as OPTIONS say.
 :cancel is what `DELETE .../inbox/ID' does: `event' dispatches the

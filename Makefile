@@ -29,7 +29,8 @@ GUI = test/gui-emacs.sh $(GUI_EMACS)
 
 # OpenCode checkout whose API document `contract' checks requests against;
 # its dependencies must be installed (bun install), as ajv comes from there.
-OPENCODE ?= $(HOME)/local/source/opencode
+# Not named OPENCODE: OpenCode sets OPENCODE=1 in the shells it runs.
+OPENCODE_SOURCE ?= $(HOME)/local/source/opencode
 CONTRACT_LOG ?= $(or $(TMPDIR),$(TEMP),/tmp)/opencode-el-requests.jsonl
 
 all: compile test
@@ -118,8 +119,8 @@ test-gui: test-compile
 
 contract:
 	$(BATCH) -l dev/contract/record-requests.el "$(CONTRACT_LOG)"
-	NODE_PATH="$$(ls -d "$(OPENCODE)"/node_modules/.bun/ajv@8*/node_modules | head -1)" \
-	  bun dev/contract/validate.ts "$(OPENCODE)/packages/protocol/openapi.json" "$(CONTRACT_LOG)"
+	NODE_PATH="$$(ls -d "$(OPENCODE_SOURCE)"/node_modules/.bun/ajv@8*/node_modules | head -1)" \
+	  bun dev/contract/validate.ts "$(OPENCODE_SOURCE)/packages/protocol/openapi.json" "$(CONTRACT_LOG)"
 
 lint:
 	$(BATCH) --eval '(dolist (file (list $(patsubst %,"%",$(SOURCES)))) (checkdoc-file file))'

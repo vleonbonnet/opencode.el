@@ -34,12 +34,6 @@ The fake service answers preflights with `opencode-test-reports'."
          (with-current-buffer (opencode-test-open (opencode-test-scenario "text"))
            ,@body)))))
 
-(defun opencode-test-type-and-send (text)
-  "Type TEXT at the prompt and press RET."
-  (goto-char (point-max))
-  (insert text)
-  (opencode-send-input))
-
 (defun opencode-test-sent-body (suffix)
   "Return the body of the latest request whose path ends in SUFFIX."
   (plist-get (seq-find (lambda (request) (string-suffix-p suffix (plist-get request :path)))

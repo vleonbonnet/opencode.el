@@ -515,20 +515,20 @@ next function still runs for the service of the turn's buffer."
 (defvar opencode-test-risky-applied nil
   "Set by the risky directory-local `eval' of `opencode-test-with-risky-project'.")
 
-(defvar opencode-test-asked nil
+(defvar opencode-test-edit-questions nil
   "Questions asked while processing files, newest first.")
 
 (defmacro opencode-test-with-risky-project (file &rest body)
   "Run BODY with FILE bound to a Lisp file of a project with risky local variables.
 Its .dir-locals.el sets a safe variable and evaluates a form, which is
-risky.  Any question asked is recorded in `opencode-test-asked', as
+risky.  Any question asked is recorded in `opencode-test-edit-questions', as
 batch Emacs never asks: confirming local variables, reading a
 character, a yes or no, unless interaction is inhibited."
   (declare (indent 1) (debug t))
   `(let* ((root (file-name-as-directory (make-temp-file "opencode-risky-" t)))
           (,file (expand-file-name "edited.el" root))
           (opencode-test-risky-applied nil)
-          (opencode-test-asked nil))
+          (opencode-test-edit-questions nil))
      (with-temp-file (expand-file-name ".dir-locals.el" root)
        (prin1 '((nil . ((fill-column . 61) (eval . (setq opencode-test-risky-applied t)))))
               (current-buffer)))
@@ -539,7 +539,7 @@ character, a yes or no, unless interaction is inhibited."
                      (lambda (&rest _)
                        (if inhibit-interaction
                            (signal 'inhibited-interaction nil)
-                         (push kind opencode-test-asked)
+                         (push kind opencode-test-edit-questions)
                          nil))))
            (cl-letf (((symbol-function 'hack-local-variables-confirm) (ask 'local-variables))
                      ((symbol-function 'read-char-from-minibuffer) (ask 'read-char))
@@ -563,11 +563,11 @@ answer."
         (should (derived-mode-p 'emacs-lisp-mode))
         (should (= fill-column 61)))
       (opencode-release-edited-file buffer))
-    (should-not opencode-test-asked)
+    (should-not opencode-test-edit-questions)
     (should-not opencode-test-risky-applied)
     (let ((emacs-lisp-mode-hook (list (lambda () (y-or-n-p "Set this buffer up? ")))))
       (opencode-release-edited-file (opencode-visit-edited-file file)))
-    (should-not opencode-test-asked)
+    (should-not opencode-test-edit-questions)
     (should-not opencode-test-risky-applied)))
 
 (ert-deftest opencode-test-live-edit-processing-never-asks ()
@@ -589,7 +589,7 @@ answer."
         (should (equal (with-temp-buffer (insert-file-contents file) (buffer-string))
                        "(defun edited ()\n  'x)\n"))
         (should-not (find-buffer-visiting file))))
-    (should-not opencode-test-asked)
+    (should-not opencode-test-edit-questions)
     (should-not opencode-test-risky-applied)))
 
 (ert-deftest opencode-test-replay-runs-no-edit-hooks ()
@@ -611,7 +611,7 @@ answer."
           (should-not opencode--files-edited-this-turn))
         (should-not opencode-test-edits)
         (should-not (find-buffer-visiting file))))
-    (should-not opencode-test-asked)))
+    (should-not opencode-test-edit-questions)))
 
 ;;;; Prettier
 

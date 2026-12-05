@@ -11,6 +11,19 @@
 
 (require 'opencode-test-helpers)
 
+;; Named apart from `opencode-test-capturing-messages' of the pending
+;; tests, which returns BODY's value: run with every test file loaded, as
+;; `make contract' runs them, a test here used that one.
+(defmacro opencode-test-messages-shown (&rest body)
+  "Run BODY and return the messages it showed, oldest first."
+  (declare (indent 0) (debug t))
+  `(let ((messages nil))
+     (cl-letf (((symbol-function 'message)
+                (lambda (format &rest arguments)
+                  (when format (push (apply #'format-message format arguments) messages)))))
+       ,@body)
+     (nreverse messages)))
+
 (ert-deftest opencode-test-permission-marks-its-tool ()
   "A permission marks its tool with why it asks; its expansion starts with the asking rule."
   (opencode-test-with-server
@@ -873,7 +886,7 @@ Opened directly, it is answered alike, and never said deferred."
         (with-current-buffer buffer (opencode-respond))
         (opencode-test-keys "4 l a t")
         (should (member "The OpenCode question was answered elsewhere"
-                        (opencode-test-capturing-messages
+                        (opencode-test-messages-shown
                           (opencode-test-dispatch
                            `(((type . "form.replied") (data (sessionID . ,id) (id . "frm_five"))))))))
         (should-not (get-buffer opencode-question-buffer-name))
@@ -1270,10 +1283,6 @@ in `opencode-test-answered' instead."
   "Type TEXT at the end of the input."
   (goto-char (point-max))
   (insert text))
-
-(defun opencode-test-typed ()
-  "Return the input typed at the current buffer's prompt."
-  (buffer-substring-no-properties (opencode-pmark) (point-max)))
 
 (defun opencode-test-sends ()
   "Return the bodies of the prompts, commands and shell commands requested, oldest first."
@@ -1677,16 +1686,6 @@ BACKGROUND runs the child in the background, as for
 
 ;;;; Answering a subagent's request from its parent
 
-(defmacro opencode-test-capturing-messages (&rest body)
-  "Run BODY and return the messages it showed, oldest first."
-  (declare (indent 0) (debug t))
-  `(let ((messages nil))
-     (cl-letf (((symbol-function 'message)
-                (lambda (format &rest arguments)
-                  (when format (push (apply #'format-message format arguments) messages)))))
-       ,@body)
-     (nreverse messages)))
-
 (ert-deftest opencode-test-background-subagent-in-place ()
   "Answered in place, a parent answers the request of a subagent it runs in the background."
   (opencode-test-with-server
@@ -1764,7 +1763,7 @@ BACKGROUND runs the child in the background, as for
         (should-not (opencode--waiting-subagent)))
       (opencode-test-in-place parent
         (should (member "No pending OpenCode request"
-                        (opencode-test-capturing-messages
+                        (opencode-test-messages-shown
                           (opencode-respond-session parent nil t))))
         (should-not (bound-and-true-p transient--prefix))))))
 
@@ -1803,7 +1802,7 @@ BACKGROUND runs the child in the background, as for
            (id (opencode-test-scenario "question"))
            (buffer (opencode-test-open-empty id))
            (messages (cl-letf (((symbol-function 'opencode-buffer-active-p) (lambda (_) t)))
-                       (opencode-test-capturing-messages
+                       (opencode-test-messages-shown
                          (opencode-test-dispatch-until (opencode-test-events id) "form.created")))))
       (should (member "OpenCode question pending; C-' A answers it" messages))
       (with-current-buffer buffer
@@ -1813,11 +1812,11 @@ BACKGROUND runs the child in the background, as for
           (opencode-test-with-transients buffer
             (opencode-respond)
             (should (member "OpenCode question deferred; C-' A resumes it"
-                            (opencode-test-capturing-messages (opencode-test-keys "q")))))
+                            (opencode-test-messages-shown (opencode-test-keys "q")))))
           (let ((opencode-test-routes (cons (list 'post "/reply\\'" (lambda (_) '(:error 500 "busy")))
                                             opencode-test-routes)))
             (should (seq-some (lambda (message) (string-suffix-p "; C-' A retries" message))
-                              (opencode-test-capturing-messages (opencode-form-send entry))))))))))
+                              (opencode-test-messages-shown (opencode-form-send entry))))))))))
 
 (ert-deftest opencode-test-permission-hints-name-keys ()
   "Permission hints name the keys of `opencode-command-keys-function'."
@@ -1826,21 +1825,21 @@ BACKGROUND runs the child in the background, as for
            (id (opencode-test-scenario "permission"))
            (buffer (opencode-test-open-empty id))
            (messages (cl-letf (((symbol-function 'opencode-buffer-active-p) (lambda (_) t)))
-                       (opencode-test-capturing-messages
+                       (opencode-test-messages-shown
                          (opencode-test-dispatch-until (opencode-test-events id) "permission.asked")))))
       (should (member "OpenCode permission pending; C-' A answers it" messages))
       (with-current-buffer buffer
         (let ((permission (car opencode-pending-permissions)))
           (should (equal (overlay-get (opencode--permission-block permission) 'help-echo)
                          "Permission pending: Run rm junk.txt, rule \"rm *\": rm junk.txt.  C-' A responds."))
-          (should (equal (opencode-test-capturing-messages
+          (should (equal (opencode-test-messages-shown
                            (let ((opencode--active-permission (list :buffer buffer :id (plist-get permission :id))))
                              (opencode--permission-on-exit)))
                          '("OpenCode permission deferred; C-' A resumes it")))
           (let ((opencode-test-routes (cons (list 'post "/reply\\'" (lambda (_) '(:error 500 "busy")))
                                             opencode-test-routes)))
             (should (seq-some (lambda (message) (string-suffix-p "; C-' A retries" message))
-                              (opencode-test-capturing-messages
+                              (opencode-test-messages-shown
                                 (opencode-permission-reply permission 'once))))))))))
 
 (ert-deftest opencode-test-session-hints-name-keys ()
