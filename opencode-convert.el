@@ -60,7 +60,8 @@
 (defun opencode--conversation-content (item)
   "Return Markdown for assistant content ITEM, or nil when it has nothing to show.
 A progress update is text for the user, of which the provider returned
-a summary: it shows as Markdown, as the session buffer shows it."
+a summary: it shows as Markdown, as the session buffer shows it.  So
+do the bodies of a question call's questions, before the call."
   (let-alist item
     (pcase .type
       ("text" (and .text (not (string-empty-p .text)) .text))
@@ -71,7 +72,10 @@ a summary: it shows as Markdown, as the session buffer shows it."
         ;; Withheld reasoning arrives encrypted, with no text.
         ((and .text (not (string-empty-p .text)))
          (concat "### Reasoning\n\n" (opencode-fenced-block .text "text")))))
-      ("tool" (opencode--conversation-tool item)))))
+      ("tool" (concat (when-let* (((equal .name "question"))
+                                  (body (opencode-question-bodies .state.input)))
+                        (concat body "\n\n"))
+                      (opencode--conversation-tool item))))))
 
 (defun opencode--conversation-user (message)
   "Return the parts of user MESSAGE."

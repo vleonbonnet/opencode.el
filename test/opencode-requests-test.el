@@ -553,33 +553,40 @@ question, which carries the body too.  Return the form."
     form))
 
 (defun opencode-test-check-question-body (block answered)
-  "Check that question BLOCK's expansion shows its body as Markdown before the question.
-ANSWERED tells that the expansion shows the answers rather than the keys."
-  (should (overlay-get block 'opencode-expanded))
+  "Check that question BLOCK's body shows once, above it, as the agent's text.
+The body is Markdown of the call's message, its table laid out as an
+answer's, and the latest answer starts with it.  The block's expansion
+shows the question alone, verbatim, with its options, or its answers
+when ANSWERED."
+  (let* ((before (buffer-substring-no-properties (point-min) (overlay-start block)))
+         (offset (string-search "Justin asked" before))
+         (body (+ (point-min) offset)))
+    (should (string-search "Justin asked whether hardening goes to the QSRR.\n\nDraft reply:\n\n> Hi Justin," before))
+    (should (string-suffix-p "|Choice|Effect      |\n|------|------------|\n|Post  |Sends it now|\n\n" before))
+    (should (length= (split-string (buffer-string) "Justin asked") 2))
+    (should (equal (get-text-property body 'opencode-message) "msg_body"))
+    (should (= opencode-last-response-start body))
+    (should-not (opencode-fontify-kinds body))
+    (font-lock-ensure body (overlay-start block))
+    (should (memq 'markdown-ts-bold
+                  (ensure-list (get-text-property (+ (point-min) (string-search "yes" before offset)) 'face)))))
+  (unless (overlay-get block 'opencode-expanded) (opencode-expand-block block))
   (let* ((content (overlay-get block 'opencode-content-overlay))
          (start (overlay-start content))
-         (text (buffer-substring-no-properties start (overlay-end content)))
-         (body (+ start (string-search "Justin asked" text)))
-         (question (+ start (string-search "❓ Post the reply above?" text))))
-    (should (string-prefix-p "Justin asked whether hardening goes to the QSRR.\n\nDraft reply:\n\n> Hi Justin," text))
+         (text (buffer-substring-no-properties start (overlay-end content))))
+    (should (string-prefix-p "❓ Post the reply above?" text))
     (should (string-search (if answered "  ✓ Post it" "  1. Post it") text))
-    (should (< body question))
-    ;; The question is verbatim, the body Markdown, its table laid out as an answer's.
-    (should (equal (opencode-fontify-kinds question) '(verbatim)))
-    (should-not (opencode-fontify-kinds body))
-    (should (string-search "|Choice|Effect      |\n|------|------------|\n|Post  |Sends it now|" text))
-    (font-lock-ensure start (overlay-end content))
-    (should (memq 'markdown-ts-bold (ensure-list (get-text-property (+ start (string-search "yes" text)) 'face))))
-    (should-not (get-text-property question 'face))))
+    (should (equal (opencode-fontify-kinds start) '(verbatim)))))
 
 (ert-deftest opencode-test-question-body ()
-  "A question's body shows whole before it, as Markdown, while it waits and once answered, live as replayed."
+  "A question's body shows above its block as the agent's text, live as replayed."
   (opencode-test-with-server
     (let* ((id (opencode-test-scenario "question"))
            (buffer (opencode-test-open-empty id)))
       (opencode-test-turn id "started")
       (opencode-test-question-with-body id "msg_body" "call_body")
       (with-current-buffer buffer
+        (should (overlay-get (opencode-block "call_body") 'opencode-expanded))
         (opencode-test-check-question-body (opencode-block "call_body") nil))
       (opencode-test-dispatch
        `(((type . "form.replied") (data (sessionID . ,id) (id . "frm_body")))
@@ -589,8 +596,8 @@ ANSWERED tells that the expansion shows the answers rather than the keys."
                 (metadata (answers ("Post it")))))))
       (with-current-buffer buffer
         (let ((block (opencode-block "call_body")))
+          ;; Answered, the block collapses; the body stays in view.
           (should-not (overlay-get block 'opencode-expanded))
-          (opencode-expand-block block)
           (opencode-test-check-question-body block t)))))
   ;; Replayed, the call's input carries the body.
   (opencode-test-with-transcript
@@ -604,9 +611,38 @@ ANSWERED tells that the expansion shows the answers rather than the keys."
                                          (content ((type . "text") (text . "Answered.")))
                                          (metadata (answers ("Post it")))))))
     (with-current-buffer (opencode-test-open (opencode-test-session))
-      (let ((block (opencode-block "call_body")))
-        (opencode-expand-block block)
-        (opencode-test-check-question-body block t)))))
+      (opencode-test-check-question-body (opencode-block "call_body") t))))
+
+(ert-deftest opencode-test-question-body-without-input-start ()
+  "A question call announced only with its input shows its body above its block, once."
+  (opencode-test-with-server
+    (let* ((id (opencode-test-scenario "question"))
+           (buffer (opencode-test-open-empty id))
+           (called `((type . "session.tool.called")
+                     (data (sessionID . ,id) (assistantMessageID . "msg_body") (id . "call_body")
+                           (name . "question")
+                           (input (questions ((question . "Post the reply above?") (header . "Reply")
+                                              (body . ,opencode-test-question-body)
+                                              (options ((label . "Post it"))))))))))
+      (opencode-test-turn id "started")
+      (opencode-test-dispatch
+       `(((type . "session.step.started") (data (sessionID . ,id) (assistantMessageID . "msg_body")))
+         ,called
+         ;; The same input again writes nothing more.
+         ,called))
+      (with-current-buffer buffer
+        (opencode-test-check-question-body (opencode-block "call_body") nil)))))
+
+(ert-deftest opencode-test-question-body-in-old-block ()
+  "A block written before bodies showed above it keeps its questions' bodies in its expansion."
+  (let ((questions `(((question . "Post the reply above?") (header . "Reply")
+                      (body . ,opencode-test-question-body) (options ((label . "Post it")))))))
+    (should (string-prefix-p "❓ Post the reply above?"
+                             (substring-no-properties (opencode-format-questions questions))))
+    (should (string-prefix-p "Justin asked whether hardening goes to the QSRR."
+                             (substring-no-properties (opencode-format-questions questions nil t))))
+    (should (equal (opencode-question-bodies `((questions . ,questions))) opencode-test-question-body))
+    (should-not (opencode-question-bodies "{\"questions\": [{"))))
 
 (ert-deftest opencode-test-question-body-in-panel ()
   "The question panel shows a question's body whole, read as Markdown, before the question."

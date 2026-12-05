@@ -61,6 +61,17 @@
     (should (string-search "### Reasoning\n\n```text\nPondering.\n```" text))
     (should (length= (split-string text "### Progress update") 3))))
 
+(ert-deftest opencode-test-transcript-question-body ()
+  "A question's body is the agent's text, before the call."
+  (let ((text (opencode-conversation-markdown
+               (list (opencode-test-step
+                      "msg_question"
+                      '((type . "tool") (id . "call_q") (name . "question")
+                        (state (status . "completed")
+                               (input (questions ((question . "Post it?") (body . "The **draft** reply.\n"))))
+                               (content ((type . "text") (text . "Answered."))))))))))
+    (should (string-search "## Assistant\n\nThe **draft** reply.\n\n### Tool call: question" text))))
+
 (ert-deftest opencode-test-copy-conversation ()
   "The transcript of the current session lands in the kill ring."
   (opencode-test-with-server

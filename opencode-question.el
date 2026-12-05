@@ -58,14 +58,6 @@
 
 ;;;; Questions
 
-(defun opencode-field-body (field)
-  "Return the Markdown body FIELD carries, trimmed, or nil when it has none.
-FIELD is a form's field, or a question of the question tool's input,
-which carries the same body: what the user needs to answer it, shown
-in full before it."
-  (let ((body (alist-get 'body field)))
-    (and (stringp body) (not (string-blank-p body)) (string-trim body))))
-
 (defun opencode-question--line (value)
   "Return VALUE trimmed when it is a string holding text, else nil."
   (and (stringp value) (not (string-blank-p value)) (string-trim value)))
@@ -322,18 +314,20 @@ the rows are numbered as the panel numbers them."
        ((null chosen) (list (opencode-question--face "  (unanswered)" 'shadow)))))
      "\n")))
 
-(defun opencode-format-questions (questions &optional answers)
+(defun opencode-format-questions (questions &optional answers bodies)
   "Return QUESTIONS, the question tool's input, with their options.
-Each question's body comes first, read as Markdown, as an answer is,
-its tables laid out as an answer's; the rest is verbatim.  The options
-are numbered as the question panel numbers them.  ANSWERS, the chosen
-labels per question, marks each chosen option and shows typed answers
-in place of the numbers."
+The options are numbered as the question panel numbers them; the text
+is verbatim.  ANSWERS, the chosen labels per question, marks each
+chosen option and shows typed answers in place of the numbers.  BODIES
+puts each question's body first, read as Markdown, as an answer is,
+its tables laid out as an answer's: for a block written before the
+transcript showed bodies above their block (see
+`opencode-question-body-above')."
   (string-join
    (cl-loop for input in questions
             for index from 0
             for question = (opencode-question-from-input input)
-            for body = (plist-get question :body)
+            for body = (and bodies (plist-get question :body))
             collect
             (concat
              (when body

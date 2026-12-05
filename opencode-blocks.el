@@ -276,6 +276,23 @@ Questions are shortened so the answers stay within the summary width."
                               text))
      "; ")))
 
+(defun opencode-field-body (field)
+  "Return the Markdown body FIELD carries, trimmed, or nil when it has none.
+FIELD is a form's field, or a question of the question tool's input,
+which carries the same body: what the user needs to answer it, shown
+in full before it."
+  (let ((body (alist-get 'body field)))
+    (and (stringp body) (not (string-blank-p body)) (string-trim body))))
+
+(defun opencode-question-bodies (input)
+  "Return the bodies of question tool INPUT's questions as one text, or nil.
+Each is Markdown the agent wrote for the user before its question: the
+transcript shows them as the agent's text, above the call's block (see
+`opencode-question-body-above')."
+  (when-let* (((listp input))
+              (bodies (seq-keep #'opencode-field-body (alist-get 'questions input))))
+    (string-join bodies "\n\n")))
+
 (defun opencode-call-tool-function (functions tool input)
   "Call the function FUNCTIONS, an alist, has for TOOL with INPUT.
 Return its value, or nil when TOOL has none or it fails: a package's
@@ -1521,6 +1538,28 @@ after it, as `opencode-call-preserving-viewport' keeps them."
                                  'opencode-message (opencode-reasoning-key-message key)))
               (finish (opencode-insert-output-at start (concat prefix prose "\n\n"))))
          (opencode-progress-update-mark key from (- finish 2))
+         (opencode-set-last-response-start from))))))
+
+(defun opencode-question-body-above (overlay text message)
+  "Write TEXT above question block OVERLAY as the agent's text for MESSAGE.
+TEXT, the bodies of its questions (see `opencode-question-bodies'), is
+read as Markdown, its tables laid out, as an answer is, and its start
+becomes the latest answer's.  The block was written when the call
+started, before its input brought the bodies.  Points in the block stay
+in it, and those following output after it, as
+`opencode-call-preserving-viewport' keeps them."
+  (let ((start (overlay-start overlay)))
+    (opencode-call-preserving-viewport
+     (current-buffer)
+     (lambda ()
+       (let* ((prefix (if (or (= start (point-min))
+                              (and (> start (1+ (point-min)))
+                                   (equal (buffer-substring-no-properties (- start 2) start) "\n\n")))
+                          "" "\n"))
+              (from (+ start (length prefix)))
+              (finish (opencode-insert-output-at
+                       start (concat prefix (propertize text 'opencode-message message) "\n\n"))))
+         (opencode-render-tables-between from (- finish 2))
          (opencode-set-last-response-start from))))))
 
 (defun opencode-reasoning-end (key text native &optional progress)

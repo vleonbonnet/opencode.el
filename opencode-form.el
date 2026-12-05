@@ -161,7 +161,8 @@ A question block, expanded while it waited, collapses."
       (opencode--form-resolved (plist-get entry :id)))))
 
 (defun opencode--question-block-content (data)
-  "Return the expansion of question tool block DATA, or nil for other blocks."
+  "Return the expansion of question tool block DATA, or nil for other blocks.
+It holds its questions' bodies only when they are not written above it."
   (when (and (eq (plist-get data :type) 'tool) (equal (plist-get data :tool) "question"))
     (opencode-format-questions
      (alist-get 'questions (plist-get data :input))
@@ -169,7 +170,8 @@ A question block, expanded while it waited, collapses."
       ((eq (plist-get data :waiting-kind) 'question) nil)
       ((plist-get data :answers))
       ((plist-get data :error)
-       (make-list (length (alist-get 'questions (plist-get data :input))) nil))))))
+       (make-list (length (alist-get 'questions (plist-get data :input))) nil)))
+     (not (plist-get data :body-shown)))))
 
 (add-hook 'opencode-block-content-functions #'opencode--question-block-content)
 (add-hook 'opencode-blocks-attach-functions #'opencode--form-attach)

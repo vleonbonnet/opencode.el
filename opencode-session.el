@@ -1947,12 +1947,7 @@ deltas were missed, are shown once they end."
                (key (format "%s/t/%d" id text-ordinal)))
            (if (string-empty-p text)
                (when open (opencode--await-part key))
-             (opencode-open-block 'text)
-             (opencode-set-last-response-start (opencode-pmark))
-             (setq opencode--table-scan-marker (copy-marker (opencode-pmark)))
-             (opencode--output-message text id)
-             (opencode-buttonize-output-end)
-             (opencode-align-finished-tables t)
+             (opencode--write-text text id)
              (when open
                (puthash key (list :text text :done t) opencode--text-blocks))))
          (cl-incf text-ordinal))
@@ -1978,15 +1973,29 @@ deltas were missed, are shown once they end."
             (open (opencode--await-part key))))
          (cl-incf reasoning-ordinal))
         ("tool"
-         (opencode-open-block 'tool)
-         (let ((overlay (opencode-tool-start (alist-get 'id item) (alist-get 'name item))))
-           (apply #'opencode-block-update overlay :message id
-                  (opencode-tool-data-from-content item))))))
+         ;; A question's bodies are the agent's text before it.
+         (let ((body (and (equal (alist-get 'name item) "question")
+                          (opencode-question-bodies (alist-get 'input (alist-get 'state item))))))
+           (when body (opencode--write-text body id))
+           (opencode-open-block 'tool)
+           (let ((overlay (opencode-tool-start (alist-get 'id item) (alist-get 'name item))))
+             (apply #'opencode-block-update overlay :message id
+                    (append (and body '(:body-shown t)) (opencode-tool-data-from-content item))))))))
     (opencode--note-tokens (alist-get 'tokens message))
     (when-let* ((error (alist-get 'error message))
                 ;; The turn's idle marker says it was interrupted.
                 ((not (equal (alist-get 'type error) "aborted"))))
       (opencode--output-error error))))
+
+(defun opencode--write-text (text message-id)
+  "Write TEXT, Markdown of MESSAGE-ID, as the agent's text at the process mark.
+Its start becomes the latest answer's, and its tables are laid out."
+  (opencode-open-block 'text)
+  (opencode-set-last-response-start (opencode-pmark))
+  (setq opencode--table-scan-marker (copy-marker (opencode-pmark)))
+  (opencode--output-message text message-id)
+  (opencode-buttonize-output-end)
+  (opencode-align-finished-tables t))
 
 (defun opencode--output-message (text message-id)
   "Write TEXT for MESSAGE-ID, tagging it so commands find its message."
@@ -2384,10 +2393,19 @@ the hooks of a finished call, as the call did end live."
            (opencode-block-update (opencode-tool-start id (alist-get 'name data)) :message message)))
         ("session.tool.called"
          (when (and live (not done))
-           (unless overlay
-             (opencode-open-block 'tool)
-             (opencode-tool-start id (or (alist-get 'name data) "tool")))
-           (opencode-tool-update id :input (alist-get 'input data) :status "running" :message message)))
+           (let* ((input (alist-get 'input data))
+                  (tool (if overlay (plist-get (opencode-block-data overlay) :tool) (alist-get 'name data)))
+                  ;; A question's bodies are the agent's text before it, written once.
+                  (body (and (equal tool "question")
+                             (not (and overlay (plist-get (opencode-block-data overlay) :body-shown)))
+                             (opencode-question-bodies input))))
+             (cond
+              (overlay (when body (opencode-question-body-above overlay body message)))
+              (t (when body (opencode--write-text body message))
+                 (opencode-open-block 'tool)
+                 (opencode-tool-start id (or (alist-get 'name data) "tool"))))
+             (apply #'opencode-tool-update id :input input :status "running" :message message
+                    (and body '(:body-shown t))))))
         ("session.tool.progress"
          (when (and overlay (not done))
            (let* ((metadata (alist-get 'metadata data))
