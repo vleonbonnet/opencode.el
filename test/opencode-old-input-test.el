@@ -30,10 +30,6 @@
   "Return how many prompts were requested."
   (length (opencode-test-requests-to 'post "/prompt")))
 
-(defun opencode-test-typed ()
-  "Return the input typed at the current buffer's prompt."
-  (buffer-substring-no-properties (opencode-pmark) (point-max)))
-
 (defmacro opencode-test-with-recorded-old-input (&rest body)
   "Run BODY with `opencode-old-input-function' recording its calls.
 The calls are in `recorded', newest first, as (TEXT BUFFER CURRENT)."

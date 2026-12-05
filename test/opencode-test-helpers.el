@@ -701,5 +701,17 @@ output, an answer in Markdown and the turn's end: six parts."
                                       opencode-test-requests)
                             :body)))
 
+(defun opencode-test-typed ()
+  "Return the input typed at the current buffer's prompt."
+  (buffer-substring-no-properties (opencode-pmark) (point-max)))
+
+(defun opencode-test-type-and-send (text &optional queue)
+  "Type TEXT at the input and send it, queued after the turn with QUEUE.
+Return the message ID of the prompt sent, as `opencode-test-sent-id'."
+  (goto-char (point-max))
+  (insert text)
+  (if queue (opencode-queue-input) (opencode-send-input))
+  (opencode-test-sent-id))
+
 (provide 'opencode-test-helpers)
 ;;; opencode-test-helpers.el ends here
