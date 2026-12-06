@@ -165,33 +165,6 @@ function does not stop the others.")
   "Functions called in each session buffer after the stream reconnects.
 Each receives the session info fetched from the server.")
 
-(defvar opencode-last-model nil
-  "Model reference (alist id, providerID, variant) chosen last for a session.
-A model is chosen by switching a session to it (`opencode-switch-model',
-which switching to an agent pinning a model does too) or by creating a
-session on it (`opencode-session-create' given a MODEL).  Sending a
-prompt chooses nothing: a session keeps its model, and its prompts,
-however many, must not make that model the one new sessions start on.
-See `opencode-new-session-model'.")
-(add-to-list 'savehist-additional-variables 'opencode-last-model)
-
-(defvar opencode-project-picks nil
-  "Model reference chosen last in each project, newest first, as (PROJECT . MODEL).
-PROJECT is the `opencode-project-key' of the directory of the session
-the model was chosen for, as `opencode-last-model' is chosen.  A new
-session of a project runs `opencode-last-model' served by the provider
-of the project's pick; see `opencode-last-pick'.")
-(add-to-list 'savehist-additional-variables 'opencode-project-picks)
-
-(defconst opencode--project-picks-limit 100
-  "Count of projects `opencode-project-picks' keeps, those chosen in last.")
-
-(defvar opencode-model-identity-function #'opencode-model-identity
-  "Function telling the model a model reference or catalog entry stands for.
-It is called with one, an alist with `id' and `providerID', and returns
-a value that is `equal' for two providers serving the same model, though
-they may spell its identifier differently.  See `opencode-last-pick'.")
-
 (defvar-local opencode-session-info nil
   "Session info alist as last fetched from the server.")
 
@@ -203,12 +176,6 @@ they may spell its identifier differently.  See `opencode-last-pick'.")
 
 (defvar-local opencode-session-model nil
   "Model reference (alist id, providerID, variant) the session runs with.")
-
-(defvar-local opencode-session-start-note nil
-  "Why the session started on another model than the one chosen last, or nil.
-A sentence naming both, as `opencode-session-create' told it in the
-echo area, when the model catalog showed the model chosen last
-unavailable in the session's directory.")
 
 (defvar-local opencode-session-tokens nil
   "Context tokens of the session, or nil when unknown.
@@ -382,8 +349,8 @@ A catalog fetched by a request begun before the latest one stays stale.")
 
 (defcustom opencode-catalog-changed-functions nil
   "Abnormal hook run when a location's catalog changed.
-Each function receives the catalog's kind, `agent', `model', `provider'
-or `command', and the location's normalized directory.  It runs when a
+Each function receives the catalog's kind, `agent', `model', `provider',
+`command' or `last', and the location's normalized directory.  It runs when a
 catalog arrives for the first time, and when one fetched again, after
 an event said it changed or the event stream reopened, arrives
 different; a catalog fetched again unchanged runs nothing.  What was
@@ -394,8 +361,10 @@ afterwards."
 
 (defconst opencode--catalog-paths
   '((agent . "/api/agent") (model . "/api/model") (provider . "/api/provider")
-    (command . "/api/command"))
-  "Catalog kinds and their routes.")
+    (command . "/api/command") (last . "/api/experimental/model/last"))
+  "Catalog kinds and their routes.
+The kind `last' is the service's last model in a location, a model
+reference or nil (see `opencode-last-model').")
 
 (defun opencode--catalog-key (kind directory)
   "Return the key of the KIND catalog of DIRECTORY, by default the current location.
@@ -695,7 +664,7 @@ running may answer from before the change, so another follows it."
   (when-let* ((directory (opencode-event-directory event))
               (kinds (pcase (alist-get 'type event)
                        ("agent.updated" '(agent))
-                       ((or "model.updated" "provider.updated" "integration.updated") '(model provider))
+                       ((or "model.updated" "provider.updated" "integration.updated") '(model provider last))
                        ("command.updated" '(command)))))
     (dolist (kind kinds)
       (let ((key (cons directory kind)))
@@ -737,14 +706,6 @@ exist is asked once again, its absence no longer logged."
                 (and (equal (alist-get 'id entry) .id)
                      (equal (alist-get 'providerID entry) .providerID)))
               (opencode-catalog 'model directory))))
-
-(defun opencode-model-unavailable-p (model &optional directory)
-  "Return non-nil when the model catalog of DIRECTORY proves MODEL unavailable.
-MODEL is a model reference.  The catalog proves it once fetched, not
-empty, and without MODEL, as when its provider is down or no longer
-configured; a catalog not fetched or empty proves nothing."
-  (and (opencode-catalog 'model directory)
-       (not (opencode-model-info model directory))))
 
 (defun opencode-provider-info (provider &optional directory)
   "Return the catalog entry of PROVIDER, a provider ID, in DIRECTORY, if fetched."
@@ -1191,200 +1152,69 @@ ELSE receives the `opencode-error' of a failed request."
 AGENT nil stands for DIRECTORY's default agent."
   (alist-get 'model (opencode-agent-info (or agent (opencode-default-agent directory)) directory)))
 
+(defun opencode-last-model (&optional directory)
+  "Return the last model of the service in DIRECTORY, a model reference, or nil.
+It is the model chosen last in any client of the service, the TUI's
+model picker as much as Emacs (see `opencode-record-model'), as the
+service resolves it in DIRECTORY (`GET /api/experimental/model/last'):
+when its provider does not offer it there, the same model through
+another provider, else nil.  A new session runs it when given neither a model
+nor an agent pinning one.  It is read from the cache, as catalogs are,
+and nil until fetched; the fetch starts in the background (see
+`opencode-catalog-ensure').  A service without that route has none."
+  (opencode-catalog-ensure 'last directory))
+
 (defun opencode-new-session-model (agent &optional directory)
   "Return the model reference a new session of AGENT in DIRECTORY starts on.
 AGENT nil stands for DIRECTORY's default agent.  The model the agent
 pins comes first, as switching to that agent would select it, then the
-model chosen last, served by the provider chosen last in DIRECTORY's
-project (`opencode-last-pick').  While the model catalog proves that
-unavailable (`opencode-model-unavailable-p'), as while its provider is
-down, the nearest pick available runs instead, and the pick is kept, to
-apply again once the provider is back.  Nil leaves the choice to the
-service.  Agents and models are read from the cached catalogs."
+service's last model (`opencode-last-model').  Nil when neither is
+known yet, or the service has no last model: the service then decides.
+Read from the cached catalogs, for displays; `opencode-session-create'
+asks the service for its last model anew."
   (or (opencode--agent-pin agent directory)
-      (opencode-last-pick directory)))
+      (opencode-last-model directory)))
 
-(defun opencode-model-identity (model)
-  "Return the identifier of MODEL, a model reference or catalog entry, without provider.
-The default `opencode-model-identity-function'."
-  (alist-get 'id model))
+(defun opencode--last-models-stale ()
+  "Fetch again the cached last models of every location: one choice changes them all."
+  (maphash (lambda (key _)
+             (when (eq (cdr key) 'last)
+               (puthash key t (opencode-sv opencode--catalog-stale))
+               (opencode--catalog-enqueue key)))
+           (opencode-sv opencode--catalogs)))
 
-(defun opencode-record-pick (model &optional directory)
-  "Make MODEL, a model reference, the model chosen last, in DIRECTORY's project too.
-It becomes `opencode-last-model', and the pick of the project of
-DIRECTORY, the current location by default, in `opencode-project-picks'."
-  (setq opencode-last-model model)
-  (when-let* ((directory (or directory (opencode-location)))
-              (project (opencode-project-key directory)))
-    (setq opencode-project-picks
-          (seq-take (cons (cons project model)
-                          (seq-remove (lambda (entry) (equal (car entry) project))
-                                      opencode-project-picks))
-                    opencode--project-picks-limit))))
-
-(defun opencode--offered-as (entry model)
-  "Return MODEL, a model reference, as the catalog ENTRY of the same model offers it.
-That is ENTRY's identifier and provider, with MODEL's variant when ENTRY
-offers that variant, else none, for the provider's default."
-  `((id . ,(alist-get 'id entry))
-    (providerID . ,(alist-get 'providerID entry))
-    ,@(when-let* ((variant (alist-get 'variant model))
-                  ((seq-find (lambda (offered) (equal (alist-get 'id offered) variant))
-                             (alist-get 'variants entry))))
-        `((variant . ,variant)))))
-
-(defun opencode--served-by (model provider &optional directory)
-  "Return MODEL served by PROVIDER, as DIRECTORY's model catalog lists it, or nil.
-MODEL is a model reference, PROVIDER a provider ID.  MODEL itself when
-PROVIDER serves it; else PROVIDER's entry of the same model, as
-`opencode-model-identity-function' tells, which the cached catalog
-must list.  MODEL's variant stays when that entry offers it."
-  (cond
-   ((null model) nil)
-   ((equal (alist-get 'providerID model) provider) model)
-   (t
-    (when-let* ((identity (funcall opencode-model-identity-function model))
-                (entry (seq-find (lambda (entry)
-                                   (and (equal (alist-get 'providerID entry) provider)
-                                        (equal (funcall opencode-model-identity-function entry) identity)))
-                                 (opencode-catalog 'model directory))))
-      (opencode--offered-as entry model)))))
-
-(defun opencode--model-available-p (model directory)
-  "Return non-nil when MODEL, a model reference or nil, may run in DIRECTORY.
-It may unless DIRECTORY's model catalog proves it unavailable; see
-`opencode-model-unavailable-p'."
-  (and model (not (opencode-model-unavailable-p model directory))))
-
-(defun opencode--served-elsewhere (models directory)
-  "Return the first of MODELS another provider serves in DIRECTORY, as it serves it.
-MODELS are model references; the value is one, or nil when no provider
-DIRECTORY's model catalog lists serves any of them, as
-`opencode-model-identity-function' tells.  The providers chosen lately
-are preferred: those of MODELS, then those of `opencode-project-picks',
-newest first, then the others, in the catalog's order."
-  (let* ((catalog (opencode-catalog 'model directory))
-         (providers (delete-dups
-                     (delq nil (append (mapcar (lambda (model) (alist-get 'providerID model)) models)
-                                       (mapcar (lambda (pick) (alist-get 'providerID (cdr pick)))
-                                               opencode-project-picks)
-                                       (mapcar (lambda (entry) (alist-get 'providerID entry)) catalog))))))
-    (seq-some (lambda (model)
-                (when-let* ((identity (funcall opencode-model-identity-function model))
-                            (offers (seq-filter (lambda (entry)
-                                                  (equal (funcall opencode-model-identity-function entry)
-                                                         identity))
-                                                catalog))
-                            (entry (seq-some (lambda (provider)
-                                               (seq-find (lambda (entry)
-                                                           (equal (alist-get 'providerID entry) provider))
-                                                         offers))
-                                             providers)))
-                  (opencode--offered-as entry model)))
-              models)))
-
-(defun opencode--resolve-last-pick (directory)
-  "Return which model a new session in DIRECTORY runs, and which it was to run.
-The value is a plist.  :wanted is the model reference the picks name:
-`opencode-last-model', the model and variant chosen last in any
-project, served by the provider chosen last in DIRECTORY's project (see
-`opencode-project-picks') when that provider serves it too; else the
-model chosen last in the project; else `opencode-last-model'.  The
-provider is told to serve the same model by the cached catalog: before
-it is fetched, the project's own pick applies.
-
-:model is the model reference the session runs.  It is :wanted, unless
-DIRECTORY's model catalog proves that unavailable (see
-`opencode-model-unavailable-p'), as while its provider is down or not
-yet enabled in a location the service just started, whose plugins
-enable providers once they have read their keys.  The next of the picks
-above then runs; failing them, the same model served by another
-provider, as `opencode--served-elsewhere' finds it; failing that, the
-newest pick of another project the catalog lists.  Nil when none is
-available, which leaves the model to the service, or when no model was
-ever chosen.  The picks stay as they were, to apply again once the
-catalog lists them."
-  (let* ((own (alist-get (opencode-project-key directory) opencode-project-picks nil nil #'equal))
-         (candidates (delq nil (if own
-                                   (list (opencode--served-by opencode-last-model (alist-get 'providerID own)
-                                                              directory)
-                                         own opencode-last-model)
-                                 (list opencode-last-model)))))
-    (list :wanted (car candidates)
-          :model (or (seq-find (lambda (model) (opencode--model-available-p model directory)) candidates)
-                     (and candidates
-                          (or (opencode--served-elsewhere candidates directory)
-                              (seq-find (lambda (model) (opencode--model-available-p model directory))
-                                        (mapcar #'cdr opencode-project-picks))))))))
-
-(defun opencode-last-pick (&optional directory)
-  "Return the model reference chosen last, as a new session in DIRECTORY runs it.
-That is the :model of `opencode--resolve-last-pick': the model and
-variant chosen last, served by the provider chosen last in DIRECTORY's
-project, or, while the model catalog proves that unavailable, the
-nearest pick available; nil to leave the model to the service."
-  (plist-get (opencode--resolve-last-pick directory) :model))
-
-(defun opencode--model-phrase (model directory)
-  "Return MODEL, a model reference or catalog entry, as a message names it.
-That is its name, its variant, and the provider serving it, as
-DIRECTORY's cached catalogs name them, their identifiers standing in
-for what the catalogs lack, as for a model whose provider is down."
-  (let ((provider (alist-get 'providerID model)))
-    (format "%s%s by %s"
-            (or (alist-get 'name (opencode-model-info model directory)) (alist-get 'id model))
-            (if-let* ((variant (alist-get 'variant model))) (format " (%s)" variant) "")
-            (or (alist-get 'name (opencode-provider-info provider directory)) provider))))
-
-(defun opencode--start-note (wanted runs directory then)
-  "Call THEN with why a new session in DIRECTORY runs RUNS rather than WANTED.
-WANTED is the model reference the picks name, RUNS the one the session
-runs, nil when the service chooses.  The note is a sentence naming
-both, as `opencode--model-phrase' does once DIRECTORY's provider
-catalog is fetched, and naming the service's default model when RUNS is
-nil, as `GET /api/model/default' answers.  A fetch that fails leaves
-identifiers, or the default unnamed."
-  (let ((unavailable (format "%s, the model chosen last, is not available in %s"
-                             (opencode--model-phrase wanted directory)
-                             (abbreviate-file-name directory))))
-    (cl-flet ((named (_)
-                (if runs
-                    (funcall then (format "%s: the session runs %s"
-                                          unavailable (opencode--model-phrase runs directory)))
-                  (opencode-request
-                   'get "/api/model/default" :directory directory :buffer nil
-                   :then (lambda (response)
-                           (let ((default (opencode-request-data response)))
-                             (funcall then
-                                      (format "%s, nor is any model chosen lately: the session runs %s"
-                                              unavailable
-                                              (if (alist-get 'id default)
-                                                  (concat "the service's default, "
-                                                          (opencode--model-phrase default directory))
-                                                "the service's default model")))))
-                   :else (lambda (_)
-                           (funcall then (format "%s, nor is any model chosen lately: the session runs the service's default model"
-                                                 unavailable)))))))
-      (opencode-catalog-fetch 'provider #'named directory #'named))))
+(defun opencode-record-model (model &optional directory)
+  "Make MODEL, a model reference, the last model of the service of DIRECTORY.
+New sessions of every client of the service start on it from then on
+\(see `opencode-last-model'), its variant included.  The service keeps
+it, where its TUI keeps the models picked there.  A service without the
+route, stock or older, records nothing, silently; another failure is
+reported in the echo area."
+  (opencode-request
+   'post "/api/experimental/model/last" :directory (or directory (opencode-location)) :buffer nil
+   :body `((id . ,(alist-get 'id model))
+           (providerID . ,(alist-get 'providerID model))
+           ,@(when-let* ((variant (alist-get 'variant model))) `((variant . ,variant))))
+   :then (lambda (_) (opencode--last-models-stale))
+   :else (lambda (error)
+           (unless (eql (opencode-error-status error) 404)
+             (message "OpenCode: the last model was not recorded: %s" (opencode-error-describe error))))))
 
 (cl-defun opencode-session-create (&key (directory default-directory) title agent model
                                         (pick t) callback else no-display)
   "Create a session in DIRECTORY and open it.
-TITLE, AGENT and MODEL (a model reference) are optional; MODEL defaults
-to `opencode-new-session-model'.  A MODEL given is chosen, unless PICK
-is nil: once the session exists, it becomes the model chosen last, in
-DIRECTORY's project too (see `opencode-record-pick').  CALLBACK runs in
-the new buffer with its info; ELSE receives the `opencode-error' of a
-failed request, which is otherwise reported.  NO-DISPLAY leaves every
-window alone.
-
-A session that does not run the model chosen last, its provider
-unavailable in DIRECTORY, tells so: the echo area says which model it
-runs instead, and its buffer keeps the note in
-`opencode-session-start-note'."
+TITLE, AGENT and MODEL (a model reference) are optional.  Without
+MODEL, the session runs the model AGENT pins, AGENT nil standing for
+DIRECTORY's default agent, else the service's last model, asked anew
+\(see `opencode-last-model'), else none, the service then deciding.  A
+MODEL given is chosen, unless PICK is nil: once the session exists, it
+becomes the service's last model (see `opencode-record-model').
+CALLBACK runs in the new buffer with its info; ELSE receives the
+`opencode-error' of a failed request, which is otherwise reported.
+NO-DISPLAY leaves every window alone."
   (let ((directory (opencode-normalize-directory directory))
         (else (or else (lambda (error) (opencode-report-error (opencode-error-describe error))))))
-    (cl-flet* ((post (runs note)
+    (cl-flet* ((post (runs)
                  (opencode-request
                   'post "/api/session" :directory directory :buffer nil
                   :body `((location . ((directory . ,(opencode-directory-name directory))))
@@ -1393,37 +1223,27 @@ runs instead, and its buffer keeps the note in
                           ,@(when runs `((model . ,runs))))
                   :then (lambda (response)
                           (when (and model pick)
-                            (opencode-record-pick model directory))
-                          (when note
-                            (message "OpenCode: %s" note))
+                            (opencode-record-model model directory))
                           (opencode-session-open (opencode-request-data response)
                                                  :no-display no-display
-                                                 :callback (if note
-                                                               (lambda (info)
-                                                                 (setq opencode-session-start-note note)
-                                                                 (when callback (funcall callback info)))
-                                                             callback)
-                                                 :else else))
+                                                 :callback callback :else else))
                   :else else))
-               (create ()
-                 (let* ((pin (opencode--agent-pin agent directory))
-                        (resolved (unless pin (opencode--resolve-last-pick directory)))
-                        (runs (or pin (plist-get resolved :model)))
-                        (wanted (plist-get resolved :wanted)))
-                   (if (or (null wanted) (equal runs wanted))
-                       (post runs nil)
-                     (opencode--start-note wanted runs directory (lambda (note) (post runs note)))))))
+               (last ()
+                 ;; Asked anew: another client may have chosen since the cache filled.
+                 (opencode-request 'get "/api/experimental/model/last"
+                                   :directory directory :buffer nil
+                                   :then (lambda (response) (post (opencode-request-data response)))
+                                   :else (lambda (_) (post nil)))))
       (if model
-          (post model nil)
-        ;; The pins live in the agent catalog, what is available in the
-        ;; model catalog; without them, the last model still applies.
-        (opencode-catalog-fetch
-         'agent
-         (lambda (_)
-           (opencode-catalog-fetch 'model (lambda (_) (create)) directory
-                                   (lambda (_) (create))))
-         directory
-         (lambda (_) (create)))))))
+          (post model)
+        ;; The pins live in the agent catalog.
+        (opencode-catalog-fetch 'agent
+                                (lambda (_)
+                                  (if-let* ((pin (opencode--agent-pin agent directory)))
+                                      (post pin)
+                                    (last)))
+                                directory
+                                (lambda (_) (last)))))))
 
 (defun opencode-new-session (&optional title)
   "Create a session in the current project, prompting for TITLE with a prefix."
@@ -4491,8 +4311,9 @@ Signal a `user-error' when there is none or none is chosen."
 (cl-defun opencode-switch-agent (agent &key model then else)
   "Switch this session to AGENT, an agent its directory can run.
 The session keeps its model unless AGENT pins one, which it then
-switches to, as the TUI does; MODEL, a model reference, is selected
-instead when given.  THEN runs in the buffer once the service took
+switches to, as the TUI does, without making it the last model; MODEL,
+a model reference, is selected instead when given, and becomes the
+last model (see `opencode-switch-model').  THEN runs in the buffer once the service took
 every switch; ELSE receives the `opencode-error' of a refused one, or a
 message when AGENT is not an agent the session can run, since the
 service would select any name.  Without ELSE, failures are reported."
@@ -4506,10 +4327,11 @@ service would select any name.  Without ELSE, failures are reported."
          (with-current-buffer buffer
            (let* ((info (seq-find (lambda (entry) (equal (alist-get 'id entry) agent))
                                   (opencode-primary-agents)))
+                  (chosen model)
                   (model (or model (alist-get 'model info))))
              (cl-flet ((follow ()
                          (if model
-                             (opencode-switch-model model :then then :else else)
+                             (opencode-switch-model model :pick (and chosen t) :then then :else else)
                            (when then (funcall then)))))
                (cond
                 ((null info)
@@ -4526,21 +4348,27 @@ service would select any name.  Without ELSE, failures are reported."
                           (follow))))))))))
      nil else)))
 
-(cl-defun opencode-switch-model (model &key then else)
-  "Switch this session to MODEL, a model reference, and make it the last pick.
-It becomes the pick of the session's project too (`opencode-record-pick').
-THEN runs in the buffer once the service took the switch; ELSE receives
-the `opencode-error' of a refused one, which is otherwise reported.  The
-buffer records MODEL at once, as the selection event may trail the reply."
+(cl-defun opencode-switch-model (model &key (pick t) then else)
+  "Switch this session to MODEL, a model reference, and make it the last model.
+Once the service took the switch, MODEL becomes the model new sessions
+of every client of the service start on (see `opencode-record-model'),
+unless PICK is nil, as for an agent's pin.  THEN runs in the buffer once
+the service took the switch; ELSE receives the `opencode-error' of a
+refused one, which is otherwise reported.  The buffer records MODEL at
+once, as the selection event may trail the reply."
   (opencode--require-session)
-  (opencode-record-pick model (opencode-location))
   (if (opencode-same-model-p model opencode-session-model)
-      (when then (funcall then))
+      (progn
+        (when pick
+          (opencode-record-model model (opencode-location)))
+        (when then (funcall then)))
     (opencode-request 'post (format "/api/session/%s/model" opencode-session-id)
                       :body `((model . ,model))
                       :else (opencode--switch-failed else)
                       :then (lambda (_)
                               (setq opencode-session-model model)
+                              (when pick
+                                (opencode-record-model model (opencode-location)))
                               (force-mode-line-update)
                               (when then (funcall then))))))
 
