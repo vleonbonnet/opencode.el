@@ -1159,40 +1159,6 @@ and text marked with `opencode-fontify-as' keeps the look it asks for."
     (with-current-buffer buffer
       (opencode--lazy-treesit-ranges))))
 
-(defun opencode-markdown-string (text)
-  "Return Markdown TEXT as session buffers show it, as a string.
-Its tables are rendered by `opencode-render-table-function', its code
-blocks fontified by their languages, and the markup they hide is left
-out.  Of its text properties, only faces, displays and tooltips stay.
-For Markdown shown outside a session buffer, as the body of a question
-in the question panel.  TEXT comes back as it is when it cannot be
-read as Markdown, a grammar missing."
-  (condition-case nil
-      (with-temp-buffer
-        (opencode-markdown-setup)
-        (insert text)
-        (opencode-render-tables-between (point-min) (point-max))
-        (font-lock-mode 1)
-        (font-lock-ensure)
-        (let ((pieces nil)
-              (position (point-min)))
-          (while (< position (point-max))
-            (let ((next (next-property-change position nil (point-max))))
-              (unless (invisible-p position)
-                (let ((piece (buffer-substring-no-properties position next))
-                      (face (get-text-property position 'face))
-                      (display (get-text-property position 'display))
-                      (help (get-text-property position 'help-echo)))
-                  (set-text-properties 0 (length piece)
-                                       (append (and face (list 'face face))
-                                               (and display (list 'display display))
-                                               (and (stringp help) (list 'help-echo help)))
-                                       piece)
-                  (push piece pieces)))
-              (setq position next)))
-          (apply #'concat (nreverse pieces))))
-    (error text)))
-
 (defun opencode-remap-markdown-headings ()
   "Show this buffer's Markdown headings in `opencode-heading', if asked to.
 That is when `opencode-remap-headings' is set."

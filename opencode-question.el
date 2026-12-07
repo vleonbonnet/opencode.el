@@ -26,9 +26,10 @@
 ;; OpenCode's terminal).  Its header line holds a tab per question
 ;; and, for a batch, a last tab reviewing the answers and submitting
 ;; them; its mode line the keys.  The buffer holds the question's body,
-;; read as Markdown, the question, then its options as numbered rows,
-;; each description under its label, and last the row where an answer
-;; of one's own is typed in place.
+;; Markdown read as the transcript reads the agent's text, unless the
+;; user sees it there already, the question, then its options as
+;; numbered rows, each description under its label, and last the row
+;; where an answer of one's own is typed in place.
 ;;
 ;; A number chooses its row; the arrows, n and p, j and k move the
 ;; cursor; RET chooses the row of the cursor, which in a single-choice
@@ -44,7 +45,8 @@
 ;; question tool's input (`opencode-question-from-input'); it keeps
 ;; what is chosen in the state its caller gives it, so that an answer
 ;; put away and shown again goes on where it was; and it calls its
-;; caller back to submit or dismiss.  A question block in a transcript
+;; caller back to submit or dismiss, and to tell whether the user sees
+;; a question's body elsewhere.  A question block in a transcript
 ;; shows its options as the panel numbers them (`opencode-format-questions').
 
 ;;; Code:
@@ -368,17 +370,33 @@ lines.  A longer question scrolls, the row of the cursor in view."
 question shown, or `submit' for the review; :heading, a line naming
 the session asking, or nil; :submit, :dismiss and :closed, functions
 of no argument called once the panel went, to submit its answers,
-dismiss the form, or keep it for later; :origin, the window selected
-before it showed; :cursor, the row of the cursor; :rows, how many rows
-it shows; :field-row, the row of the field, or nil; :problem, what is
-wrong with the answer, said under it; :bodies, the bodies rendered,
-by their Markdown.")
+dismiss the form, or keep it for later; :body-shown, a function of a
+question telling that the user sees its body elsewhere, or nil;
+:service, the service its bodies' links are made for; :origin, the
+window selected before it showed; :cursor, the row of the cursor;
+:rows, how many rows it shows; :field-row, the row of the field, or
+nil; :problem, what is wrong with the answer, said under it.")
 
 (defvar-local opencode-question--field nil
   "Markers (START . END) of the panel's field, where an answer is typed, or nil.")
 
 (defvar-local opencode-question--overlays nil
   "The overlays of the panel: (POINTER CURRENT PLACEHOLDER).")
+
+(defvar-local opencode-question--top nil
+  "What the top of the panel shows, as (HEADING BODY), or nil when it was not written.
+The top is the panel's heading, then the body of the question shown;
+rendering keeps it while they stay the same, so that only the question
+and its rows are written anew.")
+
+(defvar-local opencode-question--top-end nil
+  "Marker where the top of the panel ends and the question begins, or nil.")
+
+(defvar-local opencode-question--body nil
+  "Markers (START . END) of the body the top of the panel shows, or nil.")
+
+(defvar-local opencode-question--markdown nil
+  "Whether the panel reads bodies as Markdown: t, `failed', or nil before the first body.")
 
 (defvar opencode-question--rendering nil
   "Non-nil while the panel's buffer is written anew.")
@@ -454,13 +472,135 @@ That is the option chosen first, else the typed answer, else the first row."
           (and (cdr state) (length options))
           0))))
 
-(defun opencode-question--body (body)
-  "Return Markdown BODY rendered, as the panel showed it before if it did."
-  (let ((bodies (opencode-question--get :bodies)))
-    (or (alist-get body bodies nil nil #'equal)
-        (let ((rendered (opencode-markdown-string body)))
-          (opencode-question--put :bodies (cons (cons body rendered) bodies))
-          rendered))))
+;;;;; Bodies
+
+(defun opencode-question--shown-body (index)
+  "Return the body the panel shows before question INDEX, Markdown, or nil.
+Nil when the question has none, or when the panel's caller says the
+user sees it elsewhere, in a transcript a window shows.  Asked whenever
+the panel writes the question, so that the body comes back once that
+transcript is out of view, and goes once it is in view."
+  (let ((question (nth index (opencode-question--questions))))
+    (when-let* ((body (plist-get question :body)))
+      (unless (when-let* ((shown (opencode-question--get :body-shown)))
+                (funcall shown question))
+        body))))
+
+(defun opencode-question--markdown-p ()
+  "Return non-nil when the panel reads bodies as Markdown, set up the first time.
+It is set up as session buffers are (see `opencode-markdown-setup'), so
+that a body shows as the transcript shows the agent's text; only once
+a body shows, as setting it up looks up grammars, which can take a
+tenth of a second.  Should a grammar be missing, bodies show as written."
+  (unless opencode-question--markdown
+    (setq opencode-question--markdown
+          (condition-case err
+              (progn
+                (opencode-markdown-setup)
+                ;; Its cycling would take TAB, which goes to the next question, on a heading.
+                (outline-minor-mode -1)
+                (font-lock-refresh-defaults)
+                (add-hook 'window-size-change-functions #'opencode-question--reflow nil t)
+                t)
+            (error
+             (message "OpenCode question bodies show as written: %s" (error-message-string err))
+             'failed))))
+  (eq opencode-question--markdown t))
+
+(defun opencode-question--confine ()
+  "Have the panel's Markdown parser read its body alone.
+The rest of the panel is no Markdown.  Parsed as such, the question and
+each of its rows would get a parser at every rendering, each costing
+milliseconds, and a body leaving a code block open would run over them.
+Without a body, the parser reads nothing."
+  (when (and (eq opencode-question--markdown t) (treesit-parser-p treesit-primary-parser))
+    (treesit-parser-set-included-ranges
+     treesit-primary-parser
+     (list (if-let* ((body opencode-question--body))
+               (cons (marker-position (car body)) (marker-position (cdr body)))
+             (cons (point-min) (point-min)))))))
+
+(defun opencode-question--reflow (&rest _)
+  "Lay the tables of the panel's body out again once its window changed size.
+As session buffers do theirs (see `opencode-rerender-tables-function').
+A body laid out anew moves what follows it, so the undo records of
+the field, made before, are dropped, as a rendering drops them."
+  (when opencode-question--body
+    (let ((tick (buffer-chars-modified-tick)))
+      (let ((buffer-undo-list t))
+        (opencode--rerender-tables))
+      (unless (= tick (buffer-chars-modified-tick))
+        (setq buffer-undo-list nil)
+        (set-buffer-modified-p nil)
+        (opencode-question--confine)))))
+
+(defun opencode-question--verbatim (start end)
+  "Have the panel's text from START to END show as written, whatever Markdown reads in it.
+Its faces become its `font-lock-face' too, which fontification leaves
+alone, as the transcript's text kept verbatim has them: the text the
+panel writes, and the heading its caller gives, have them as `face',
+which fontification removes."
+  (with-silent-modifications
+    (let ((position start))
+      (while (< position end)
+        (let ((next (min (next-single-property-change position 'face nil end)
+                         (next-single-property-change position 'font-lock-face nil end))))
+          (when-let* ((face (get-text-property position 'face))
+                      ((not (get-text-property position 'font-lock-face))))
+            (put-text-property position next 'font-lock-face face))
+          (setq position next))))
+    (put-text-property start end 'opencode-fontify 'verbatim)))
+
+(defun opencode-question--insert-body (body)
+  "Insert Markdown BODY at point, then a blank line, as the transcript shows the agent's text.
+The panel's own Markdown fontifies it, its links are made as output's,
+and its tables rendered by `opencode-render-table-function', for the
+service and in the directory of the buffer the panel was shown from
+\(see `opencode-question-show'); it shows as written should no grammar
+read it."
+  (let ((start (point))
+        (end (progn (insert body) (point))))
+    (when (opencode-question--markdown-p)
+      (opencode-with-service (opencode-question--get :service)
+        (with-demoted-errors "OpenCode cannot render a question's body: %S"
+          (opencode-buttonize start end t)
+          (opencode-render-tables-between start end))))
+    (goto-char (point-max))
+    (insert "\n\n")
+    (setq opencode-question--body (cons (copy-marker start) (point-marker)))))
+
+(defun opencode-question--forget-top ()
+  "Let go of the top of the panel, which the next rendering writes anew."
+  (when opencode-question--top-end
+    (set-marker opencode-question--top-end nil))
+  (when opencode-question--body
+    (set-marker (car opencode-question--body) nil)
+    (set-marker (cdr opencode-question--body) nil))
+  (setq opencode-question--top nil
+        opencode-question--top-end nil
+        opencode-question--body nil))
+
+(defun opencode-question--write-top (heading body)
+  "Write the top of the panel: HEADING, a line naming who asks, then BODY, Markdown.
+Either may be nil.  A top showing them already is kept, its body
+fontified and its tables laid out, and what follows it deleted, so that
+choosing an option writes its rows alone."
+  (let ((top (list heading body)))
+    (if (and opencode-question--top-end (equal top opencode-question--top))
+        (delete-region opencode-question--top-end (point-max))
+      (opencode-question--forget-top)
+      (erase-buffer)
+      ;; Set up before any text is written, which its folding would read.
+      (when body
+        (opencode-question--markdown-p))
+      (when heading
+        (insert heading "\n\n")
+        (opencode-question--verbatim (point-min) (point)))
+      (when body
+        (opencode-question--insert-body body))
+      (setq opencode-question--top top
+            opencode-question--top-end (point-marker))
+      (opencode-question--confine))))
 
 ;;;;; Writing the panel
 
@@ -493,9 +633,10 @@ A click on it chooses it."
                       'help-echo "mouse-1: choose")))
 
 (defun opencode-question--field-properties (row)
-  "Return the text properties of the field on ROW, where an answer is typed."
+  "Return the text properties of the field on ROW, where an answer is typed.
+What is typed shows as typed, whatever Markdown would read in it."
   (list 'opencode-question-row row 'inhibit-read-only t 'keymap opencode-question-field-map
-        'field 'opencode-question))
+        'field 'opencode-question 'opencode-fontify 'verbatim))
 
 (defun opencode-question--insert-field (row question state)
   "Insert ROW, the field where the answer to QUESTION is typed, STATE's text in it.
@@ -566,15 +707,14 @@ it its keys when it is empty."
      (when (plist-get question :required) " (required)"))))
 
 (defun opencode-question--insert-question (index)
-  "Insert question INDEX of the panel: its body, the question, then its rows."
+  "Insert question INDEX of the panel: the question, then its rows.
+Its body, if shown, is the top's (see `opencode-question--write-top')."
   (let* ((question (nth index (opencode-question--questions)))
          (state (opencode-question--state index))
          (kind (plist-get question :kind))
          (options (plist-get question :options))
          (rows 0)
          (field nil))
-    (when-let* ((body (plist-get question :body)))
-      (insert (opencode-question--body body) "\n\n"))
     (insert (propertize (concat "❓ " (plist-get question :question)) 'face 'bold) "\n"
             (propertize (opencode-question--instruction question) 'face 'shadow) "\n\n")
     (cl-loop for option in options
@@ -678,7 +818,10 @@ the row's start.  Point shows only in the field."
 
 (defun opencode-question--render (&optional same)
   "Write the panel's question, or its review, anew, the cursor on its row.
-SAME keeps the window's start, the panel showing the same question."
+SAME keeps the window's start, the panel showing the same question.
+The top, the heading and the question's body, is kept when it shows
+them already (see `opencode-question--write-top'); what follows is
+written as is, whatever Markdown would read in it."
   (when-let* ((buffer (get-buffer opencode-question-buffer-name))
               ((and opencode-question--panel (buffer-live-p buffer))))
     (with-current-buffer buffer
@@ -688,12 +831,14 @@ SAME keeps the window's start, the panel showing the same question."
              (opencode-question--rendering t)
              (inhibit-read-only t))
         (opencode-question--forget-field)
-        (erase-buffer)
-        (when-let* ((heading (opencode-question--get :heading)))
-          (insert heading "\n\n"))
-        (if (eq index 'submit)
-            (opencode-question--insert-review)
-          (opencode-question--insert-question index))
+        (opencode-question--write-top (opencode-question--get :heading)
+                                      (and (natnump index) (opencode-question--shown-body index)))
+        (goto-char (point-max))
+        (let ((rest (point)))
+          (if (eq index 'submit)
+              (opencode-question--insert-review)
+            (opencode-question--insert-question index))
+          (opencode-question--verbatim rest (point-max)))
         (setq buffer-undo-list nil)
         (set-buffer-modified-p nil)
         (opencode-question--set-cursor (opencode-question--get :cursor) t)
@@ -1075,6 +1220,7 @@ answer of one's own, the keys type it.
               mode-line-format '(:eval (opencode-question--hints))
               revert-buffer-function (lambda (&rest _)
                                        (opencode-question--commit-field)
+                                       (opencode-question--forget-top)
                                        (opencode-question--render t)))
   (opencode-remap-markdown-headings)
   (add-hook 'post-command-hook #'opencode-question--follow-point nil t)
@@ -1104,7 +1250,7 @@ Return non-nil when it showed one."
     (opencode-question--close)
     t))
 
-(cl-defun opencode-question-show (&key questions state heading submit dismiss closed)
+(cl-defun opencode-question-show (&key questions state heading submit dismiss closed body-shown)
   "Show QUESTIONS in the question panel, and select it.
 STATE is a plist kept by the caller, whose :answers, a vector, holds
 the state of each question (see `opencode-question-initial-state'),
@@ -1113,13 +1259,23 @@ keeps both up to date, so that once put away, the form shows again
 where it was.  HEADING is a line naming who asks, or nil.  SUBMIT is
 called with no argument once the answers are in STATE, DISMISS once
 the user dismissed the form, CLOSED once the panel was put away with
-the form unanswered, a form shown before put away so too."
+the form unanswered, a form shown before put away so too.
+
+A question's body shows before it, Markdown read as session buffers
+read the agent's text: its links are made for the service and in the
+directory of the buffer current here, the one asking.  BODY-SHOWN, a
+function of a question, or nil, returns non-nil when the user sees
+that question's body elsewhere, as in a transcript a window shows: the
+panel leaves it out then.  It is asked whenever the panel writes the
+question, so that what the user sees decides each time."
   (let* ((buffer (get-buffer opencode-question-buffer-name))
          (window (and buffer (get-buffer-window buffer)))
          (same (opencode-question-shown-p state))
          (origin (if (and window (eq window (selected-window)))
                      (opencode-question--get :origin)
-                   (selected-window))))
+                   (selected-window)))
+         (directory default-directory)
+         (service (opencode-current-service)))
     (unless same
       (when-let* ((opencode-question--panel)
                   (closed (opencode-question--get :closed)))
@@ -1129,17 +1285,19 @@ the form unanswered, a form shown before put away so too."
         (funcall closed)))
     (setq opencode-question--panel
           (list :questions questions :state state :heading heading :submit submit :dismiss dismiss
-                :closed closed :origin origin
-                :bodies (and same (opencode-question--get :bodies))))
+                :closed closed :body-shown body-shown :service service :origin origin))
     (let ((buffer (get-buffer-create opencode-question-buffer-name)))
       (with-current-buffer buffer
         (unless (derived-mode-p 'opencode-question-mode)
           (opencode-question-mode))
-        (opencode-question--put :cursor (opencode-question--initial-row (opencode-question--current)))
-        (opencode-question--render))
+        (setq default-directory directory)
+        (unless same
+          (opencode-question--forget-top))
+        (opencode-question--put :cursor (opencode-question--initial-row (opencode-question--current))))
+      ;; Written once shown, so that its tables are laid out for its window.
       (when-let* ((window (display-buffer buffer opencode-question-display-action)))
-        (select-window window)
-        (opencode-question--render)))))
+        (select-window window))
+      (opencode-question--render))))
 
 (provide 'opencode-question)
 ;;; opencode-question.el ends here

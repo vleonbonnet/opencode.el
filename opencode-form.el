@@ -29,9 +29,11 @@
 ;; with every option, numbered as the question panel numbers them, while
 ;; pending, and collapses to the answers once the call completes.  A
 ;; question may carry a body, the Markdown context its answer needs,
-;; which shows before it, in the block and in the panel.  Every form, the
-;; question tool's as the others, such as MCP elicitations, is answered
-;; in the question panel (see opencode-question.el).
+;; which shows before it: above the question tool's block, as the
+;; agent's text, and in the panel unless a window shows that text.
+;; Every form, the question tool's as the others, such as MCP
+;; elicitations, is answered in the question panel (see
+;; opencode-question.el).
 ;;
 ;; Each queued form keeps its own progress, the question shown and the
 ;; state of each question, so that putting one away to answer another,
@@ -276,10 +278,25 @@ question tool's has its title too."
                                 (and title (propertize title 'face 'bold))))))
     (and lines (string-join lines "\n"))))
 
+(defun opencode--form-body-shown-p (entry question)
+  "Return non-nil when the user sees the body of QUESTION, of form ENTRY, in this buffer.
+That is when a window of a visible frame shows this session buffer and
+the question tool's call asking ENTRY wrote that body above its block,
+as the agent's text (see `opencode-question-body-above').  The bodies
+of other forms' fields are nowhere in the transcript."
+  (when-let* ((body (plist-get question :body))
+              ((get-buffer-window (current-buffer) 'visible))
+              (overlay (opencode--form-block entry))
+              (data (opencode-block-data overlay))
+              ((plist-get data :body-shown)))
+    (and (member body (seq-keep #'opencode-field-body (alist-get 'questions (plist-get data :input))))
+         t)))
+
 (defun opencode--form-show (entry)
   "Answer form ENTRY of this session buffer in the question panel.
 Its answers go from this buffer, for its service, whichever buffer is
-current then."
+current then.  A question's body the transcript shows in a window is
+left out of the panel (see `opencode--form-body-shown-p')."
   (let ((buffer (current-buffer))
         (service opencode--buffer-service))
     (cl-flet ((here (function)
@@ -293,6 +310,10 @@ current then."
       (opencode-question-show
        :questions (opencode--entry-questions entry) :state entry
        :heading (opencode--form-heading entry)
+       :body-shown (lambda (question)
+                     (and (buffer-live-p buffer)
+                          (with-current-buffer buffer
+                            (opencode--form-body-shown-p entry question))))
        :submit (here (lambda () (opencode-form-send entry)))
        :dismiss (here (lambda () (opencode-form-send entry t)))
        :closed (here (lambda ()

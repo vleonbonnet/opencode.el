@@ -528,20 +528,22 @@ Draft reply:
 | Post | Sends it now |"
   "Markdown body of the question `opencode-test-question-with-body' asks.")
 
-(defun opencode-test-question-with-body (session message call &optional field)
+(defun opencode-test-question-with-body (session message call &optional field body)
   "Dispatch question CALL of assistant MESSAGE in SESSION, its question with a body, then its form.
-The form's only field is FIELD's when given, else the one asking the
+The body is BODY, Markdown, else `opencode-test-question-body'.  The
+form's only field is FIELD's when given, else the one asking the
 question, which carries the body too.  Return the form."
-  (let* ((base `((sessionID . ,session) (assistantMessageID . ,message) (id . ,call)))
+  (let* ((body (or body opencode-test-question-body))
+         (base `((sessionID . ,session) (assistantMessageID . ,message) (id . ,call)))
          (question `((question . "Post the reply above?") (header . "Reply")
-                     (body . ,opencode-test-question-body)
+                     (body . ,body)
                      (options ((label . "Post it") (description . "Send it as written"))
                               ((label . "Edit first")))))
          (form `((id . "frm_body") (sessionID . ,session) (title . "Questions")
                  (metadata (kind . "question") (tool (messageID . ,message) (id . ,call)))
                  (fields ,(or field
                               `((key . "q0") (title . "Reply") (description . "Post the reply above?")
-                                (body . ,opencode-test-question-body) (type . "string") (custom . t)
+                                (body . ,body) (type . "string") (custom . t)
                                 (options ((value . "Post it") (label . "Post it")
                                           (description . "Send it as written"))
                                          ((value . "Edit first") (label . "Edit first")))))))))
@@ -645,7 +647,30 @@ when ANSWERED."
     (should-not (opencode-question-bodies "{\"questions\": [{"))))
 
 (ert-deftest opencode-test-question-body-in-panel ()
-  "The question panel shows a question's body whole, read as Markdown, before the question."
+  "Answered in place, the question panel shows a question's body whole, read as Markdown, before the question."
+  (opencode-test-with-server
+    (let* ((id (opencode-test-scenario "question"))
+           (buffer (opencode-test-open-empty id)))
+      (opencode-test-turn id "started")
+      (opencode-test-question-with-body id "msg_body" "call_body")
+      (opencode-test-in-place id
+        (opencode-respond-session id nil t)
+        (let ((text (opencode-test-panel-text)))
+          (should (string-search "\n\nJustin asked whether hardening goes to the QSRR.\n\nDraft reply:" text))
+          (should (< (string-search "Sends it now" text) (string-search "❓ Post the reply above?" text)))
+          ;; Its markup hidden, its emphasis shown.
+          (should-not (string-search "**" text))
+          (with-current-buffer opencode-question-buffer-name
+            (should (memq 'markdown-ts-bold
+                          (ensure-list (get-text-property (opencode-test-find "yes") 'face))))))
+        ;; One question: choosing answers it.
+        (opencode-test-keys "1"))
+      (should (equal (car (opencode-test-requests-to 'post "/form/frm_body/reply"))
+                     '((answer (q0 . "Post it")))))
+      (with-current-buffer buffer (should-not (opencode-open-forms))))))
+
+(ert-deftest opencode-test-question-body-not-repeated ()
+  "The panel leaves out a body its transcript shows in a window, and shows it again once none does."
   (opencode-test-with-server
     (let* ((id (opencode-test-scenario "question"))
            (buffer (opencode-test-open-empty id)))
@@ -653,15 +678,21 @@ when ANSWERED."
       (opencode-test-question-with-body id "msg_body" "call_body")
       (opencode-test-with-transients buffer
         (with-current-buffer buffer (opencode-respond))
-        (let ((text (opencode-test-panel-text)))
-          (should (string-prefix-p "Justin asked whether hardening goes to the QSRR.\n\nDraft reply:" text))
-          (should (< (string-search "Sends it now" text) (string-search "❓ Post the reply above?" text)))
-          ;; Its markup hidden, its emphasis shown.
-          (should-not (string-search "**" text))
-          (with-current-buffer opencode-question-buffer-name
-            (should (memq 'markdown-ts-bold
-                          (ensure-list (get-text-property (1+ (string-search "yes" text)) 'face))))))
-        ;; One question: choosing answers it.
+        (should (get-buffer-window buffer 'visible))
+        (should (string-prefix-p "❓ Post the reply above?\n" (opencode-test-panel-text)))
+        (should-not (string-search "Justin asked" (opencode-test-panel-text)))
+        (opencode-test-keys "q"))
+      ;; Answered from a list, the transcript is in no window.
+      (opencode-test-in-place id
+        (opencode-respond-session id nil t)
+        (should (string-search "\n\nJustin asked whether hardening goes to the QSRR." (opencode-test-panel-text)))
+        (should (< (string-search "Justin asked" (opencode-test-panel-text))
+                   (string-search "❓ Post the reply above?" (opencode-test-panel-text))))
+        (opencode-test-keys "q"))
+      ;; Shown again in a window, the transcript has it once more.
+      (opencode-test-with-transients buffer
+        (with-current-buffer buffer (opencode-respond))
+        (should-not (string-search "Justin asked" (opencode-test-panel-text)))
         (opencode-test-keys "1"))
       (should (equal (car (opencode-test-requests-to 'post "/form/frm_body/reply"))
                      '((answer (q0 . "Post it"))))))))
@@ -789,10 +820,25 @@ left, and the panel closed."
   "Type KEYS, as the command loop would read them."
   (execute-kbd-macro (kbd keys)))
 
+(defun opencode-test-shown-text (start end)
+  "Return the text of the current buffer from START to END as it shows.
+It is fontified first, as redisplay would, and what markup hides is
+left out: invisible text, and text displayed as nothing."
+  (when (font-lock-specified-p t)
+    (font-lock-ensure start end))
+  (let ((pieces nil)
+        (position start))
+    (while (< position end)
+      (let ((next (next-char-property-change position end)))
+        (unless (or (invisible-p position) (equal (get-char-property position 'display) ""))
+          (push (buffer-substring-no-properties position next) pieces))
+        (setq position next)))
+    (apply #'concat (nreverse pieces))))
+
 (defun opencode-test-panel-text ()
-  "Return the text of the question panel."
+  "Return the text of the question panel as it shows."
   (with-current-buffer opencode-question-buffer-name
-    (buffer-substring-no-properties (point-min) (point-max))))
+    (opencode-test-shown-text (point-min) (point-max))))
 
 (defun opencode-test-panel-line (format)
   "Return the question panel's header line, or its mode line when FORMAT is `mode-line-format'.
@@ -1222,6 +1268,197 @@ session buffer otherwise."
         (should (string-search "❓ Question 1?" (opencode-test-panel-text)))
         (opencode-test-keys "1")
         (should (= (plist-get (plist-get opencode--active-form :entry) :index) 2))))))
+
+(defconst opencode-test-rich-body
+  "Run this first:
+
+```elisp
+(opencode-question-body-above overlay text message)
+```
+
+See [the docs](https://example.com/docs).
+
+| Choice | Effect |
+|---|---|
+| Post | Sends it now |"
+  "Markdown body with a code block, a link and a table, as a question may carry.")
+
+(defvar opencode-test-table-windows nil
+  "Windows `opencode-test-render-table' laid tables out for, the latest first.")
+
+(defun opencode-test-render-table (beg end)
+  "Render the Markdown table between BEG and END as the user's agent-shell renderer does.
+Its borders and cells are faced through `font-lock-face' alone, in
+`shadow' and `success', its rendering shows verbatim, and it keeps the
+Comint output properties.  The window it is laid out for, the one
+showing the buffer, goes to `opencode-test-table-windows'."
+  (push (get-buffer-window (current-buffer) t) opencode-test-table-windows)
+  (let ((output (opencode-output-properties beg))
+        (end (copy-marker end t))
+        (border (propertize "│" 'font-lock-face 'shadow)))
+    (save-excursion
+      (goto-char beg)
+      (while (< (point) end)
+        (let* ((line-end (min (pos-eol) end))
+               (cells (split-string (string-trim (buffer-substring-no-properties (point) line-end)
+                                                 "[ \t|]+" "[ \t|]+")
+                                    "[ \t]*|[ \t]*")))
+          (delete-region (point) line-end)
+          (insert (apply #'propertize
+                         (concat border
+                                 (mapconcat (lambda (cell) (propertize cell 'font-lock-face 'success))
+                                            cells border)
+                                 border)
+                         output))
+          (forward-line 1))))
+    (opencode-mark-fontify beg end 'verbatim)
+    (set-marker end nil)))
+
+(defmacro opencode-test-with-rich-body (spec &rest body)
+  "Run BODY with the panel showing `opencode-test-rich-body', answered in place.
+SPEC is (BUFFER): BUFFER is bound to the session buffer, whose
+transcript shows the body above the question's block.  Both are
+fontified, as redisplay would, and their tables rendered by
+`opencode-test-render-table'.  The question is answered after BODY."
+  (declare (indent 1) (debug ((symbolp) body)))
+  `(let ((opencode-render-table-function #'opencode-test-render-table)
+         (opencode-test-table-windows nil))
+     (opencode-test-with-server
+       (let* ((id (opencode-test-scenario "question"))
+              (,(car spec) (opencode-test-open-empty id)))
+         (opencode-test-turn id "started")
+         (opencode-test-question-with-body id "msg_body" "call_body" nil opencode-test-rich-body)
+         (with-current-buffer ,(car spec)
+           (font-lock-ensure))
+         (opencode-test-in-place id
+           (opencode-respond-session id nil t)
+           (with-current-buffer opencode-question-buffer-name
+             (font-lock-ensure))
+           ,@body
+           (opencode-test-keys "1"))))))
+
+(defun opencode-test-code-block-look (start end)
+  "Return how the body from START to END shows, as (TEXT FACES).
+TEXT is the body as it shows, FACES those of the overlays markdown-ts
+lays behind its code block."
+  (list (opencode-test-shown-text start end)
+        (seq-keep (lambda (overlay)
+                    (and (overlay-get overlay 'markdown-ts-code-block) (overlay-get overlay 'face)))
+                  (overlays-at (opencode-test-find "(opencode-question-body-above")))))
+
+(defun opencode-test-face-shown (position)
+  "Return the face text at POSITION of the current buffer shows in, overlays aside.
+That is its `face', else its `font-lock-face', as Font Lock mode shows
+it, which batch Emacs does not turn on."
+  (or (get-text-property position 'face) (get-text-property position 'font-lock-face)))
+
+(ert-deftest opencode-test-question-body-table-in-panel ()
+  "A table of a body shows in the panel in the faces it has in the transcript, laid out for the panel's window."
+  (opencode-test-with-rich-body (buffer)
+    (let ((panel (get-buffer opencode-question-buffer-name)))
+      (should (eq (car opencode-test-table-windows) (get-buffer-window panel)))
+      (dolist (text '("Sends it now" "│Post"))
+        (let ((faces (mapcar (lambda (shown)
+                               (with-current-buffer shown
+                                 (opencode-test-face-shown (opencode-test-find text))))
+                             (list buffer panel))))
+          (should (car faces))
+          (should (equal (cadr faces) (car faces))))))))
+
+(ert-deftest opencode-test-question-body-code-in-panel ()
+  "A code block of a body shows in the panel as in the transcript: on its background, with no more blank lines."
+  (opencode-test-with-rich-body (buffer)
+    (let ((transcript (with-current-buffer buffer
+                        (opencode-test-code-block-look (opencode-test-find "Run this first:")
+                                                       (overlay-start (opencode-block "call_body")))))
+          (panel (with-current-buffer opencode-question-buffer-name
+                   (opencode-test-code-block-look (opencode-test-find "Run this first:")
+                                                  (opencode-test-find "❓")))))
+      (should (equal (cadr transcript) '(markdown-ts-code-block-markup-hidden)))
+      (should (equal panel transcript)))))
+
+(ert-deftest opencode-test-question-body-link-in-panel ()
+  "A link of a body is a button in the panel, as in the transcript, which RET and a click follow."
+  (opencode-test-with-rich-body (buffer)
+    (with-current-buffer buffer
+      (should (equal (button-get (button-at (opencode-test-find "the docs")) 'url) "https://example.com/docs")))
+    (with-current-buffer opencode-question-buffer-name
+      (let ((label (opencode-test-find "the docs"))
+            (opened nil))
+        (should (equal (button-get (button-at label) 'url) "https://example.com/docs"))
+        (should-not (invisible-p label))
+        (save-excursion
+          (goto-char label)
+          (should (eq (key-binding (kbd "RET")) #'push-button)))
+        (cl-letf (((symbol-function 'browse-url) (lambda (url &rest _) (setq opened url))))
+          (push-button label))
+        (should (equal opened "https://example.com/docs"))))))
+
+(ert-deftest opencode-test-question-body-alone-is-markdown ()
+  "Only the body is Markdown in the panel: a code block it leaves open ends with it, and the rows written again get no parser."
+  (opencode-test-with-server
+    (let* ((id (opencode-test-scenario "question"))
+           (buffer (opencode-test-open-empty id)))
+      (opencode-test-turn id "started")
+      (opencode-test-question-with-body id "msg_body" "call_body" nil "Run this:\n\n```sh\nmake check")
+      (opencode-test-in-place id
+        (opencode-respond-session id nil t)
+        (with-current-buffer opencode-question-buffer-name
+          (font-lock-ensure)
+          (let ((parsers (length (treesit-parser-list nil nil 'embedded)))
+                (body (car opencode-question--body)))
+            (cl-flet ((in-code-p (text)
+                        (seq-some (lambda (overlay) (overlay-get overlay 'markdown-ts-code-block))
+                                  (overlays-at (opencode-test-find text)))))
+              (should (in-code-p "make check"))
+              (should-not (in-code-p "❓"))
+              (should-not (in-code-p "Edit first")))
+            ;; Going to the question again writes its rows again.
+            (let ((tick (buffer-chars-modified-tick)))
+              (opencode-test-keys "TAB")
+              (should (> (buffer-chars-modified-tick) tick)))
+            (font-lock-ensure)
+            (should (eq (car opencode-question--body) body))
+            (should (length= (treesit-parser-list nil nil 'embedded) parsers))))
+        (opencode-test-keys "1"))
+      (should (equal (car (opencode-test-requests-to 'post "/form/frm_body/reply"))
+                     '((answer (q0 . "Post it")))))
+      (with-current-buffer buffer (should-not (opencode-open-forms))))))
+
+(ert-deftest opencode-test-question-body-panel-window ()
+  "In a graphical frame, a body shows in the panel with its markup hidden, its code block on its background, its table laid out for the panel's window."
+  :tags '(gui)
+  (skip-unless (display-graphic-p))
+  (let ((display (symbol-function 'display-buffer))
+        (opencode-render-table-function #'opencode-test-render-table)
+        (opencode-test-table-windows nil))
+    (opencode-test-with-server
+      (let* ((id (opencode-test-scenario "question"))
+             (buffer (opencode-test-open-empty id))
+             (opencode--active-form nil))
+        (opencode-test-turn id "started")
+        (opencode-test-question-with-body id "msg_body" "call_body" nil opencode-test-rich-body)
+        (cl-letf (((symbol-function 'display-buffer) display))
+          (save-window-excursion
+            (delete-other-windows)
+            ;; No window shows the transcript, as when answering from a list.
+            (set-window-buffer (selected-window) (get-scratch-buffer-create))
+            (unwind-protect
+                (progn
+                  (with-current-buffer buffer (opencode-respond))
+                  (let ((window (selected-window)))
+                    (should (eq (window-buffer window) (get-buffer opencode-question-buffer-name)))
+                    (should (eq (car opencode-test-table-windows) window))
+                    (should (<= (window-total-height window) (/ (frame-height) 2)))
+                    (redisplay)
+                    (with-current-buffer (window-buffer window)
+                      (should (invisible-p (opencode-test-find "```")))
+                      (should (seq-some (lambda (overlay) (overlay-get overlay 'markdown-ts-code-block))
+                                        (overlays-at (opencode-test-find "(opencode-question-body-above")))))
+                    (opencode-test-keys "1")))
+              (opencode-question-close))))
+        (should (equal (car (opencode-test-requests-to 'post "/form/frm_body/reply"))
+                       '((answer (q0 . "Post it")))))))))
 
 (ert-deftest opencode-test-in-place-opens-in-background ()
   "A session without a buffer gets one in the background, loads its request, and is answered in place."
