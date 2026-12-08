@@ -89,6 +89,18 @@
           (should-not (plist-get (opencode-block-data block) :waiting-summary))
           (should-not (plist-get (opencode-block-data block) :permission-display)))))))
 
+(ert-deftest opencode-test-permission-one-line-authorization ()
+  "Use the supplied headline once and keep the script in the expanded call."
+  (let* ((text "Authorize reading claim dates on Claims (example.com)")
+         (meta `((reynard . ,text)))
+         (input '((expression . "document.title")))
+         (permission (list :action "reynard_act" :message text :metadata meta)))
+    (should (equal text (opencode-permission-title "reynard_act" '("*") meta input)))
+    (should-not (opencode-permission-why permission))
+    (let ((details (opencode--permission-display permission "reynard_act" input t)))
+      (should (string-search "document.title" details))
+      (should-not (string-search text details)))))
+
 (ert-deftest opencode-test-permission-before-tool-keeps-full-command ()
   "A request received before its tool gets a compact prompt and later a complete expansion."
   (opencode-test-with-server

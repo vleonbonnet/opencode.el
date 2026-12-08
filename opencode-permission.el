@@ -144,11 +144,18 @@ METADATA comes with the request; INPUT is the asking tool call's input."
                   (or .parentDir .path
                       (and first (if (string-match-p "\\*" first) (file-name-directory first) first))))))
         ("doom_loop" "Continue after repeated failures")
-        (_ (or (opencode-call-tool-function opencode-tool-summary-functions action input)
+        (_ (or (opencode--permission-headline metadata)
+               (opencode-call-tool-function opencode-tool-summary-functions action input)
                (format "Call %s%s" action
                        (if (and resources (not (equal resources '("*"))))
                            (format " on %s" (string-join resources ", "))
                          ""))))))))
+
+(defun opencode--permission-headline (metadata)
+  "Return the short authorization question supplied with METADATA."
+  (let ((text (or (alist-get 'approvalTitle metadata) (alist-get 'reynard metadata))))
+    (and (stringp text) (string-prefix-p "Authorize " text)
+         (car (split-string text "\n")))))
 
 (defun opencode--permission-prompt (permission input)
   "Return the one-line command or action of PERMISSION with tool INPUT."
@@ -221,21 +228,23 @@ it matched, and how many others; a resource of \"*\", which an MCP
 tool's rules never narrow, stands for the request's title.  Nil when
 neither says."
   (let ((message (plist-get permission :message)))
-    (if (and (stringp message) (not (string-empty-p (string-trim message))))
-        (opencode-permission-command-summary message)
-      (when-let* ((groups (opencode--reasons-groups (plist-get permission :reasons))))
-        (mapconcat
-         (lambda (group)
-           (let* ((rule (car group))
-                  (shown (cdr group))
-                  (resource (alist-get 'resource (car shown))))
-             (format "%s: %s%s"
-                     (if rule (format "rule \"%s\"" (alist-get 'resource rule)) "no rule allows")
-                     (if (equal resource "*")
-                         (or (plist-get permission :title) resource)
-                       (opencode-permission-command-summary resource))
-                     (if (cdr shown) (format " (+%d)" (length (cdr shown))) ""))))
-         groups "; ")))))
+    (cond
+     ((and message (equal message (opencode--permission-headline (plist-get permission :metadata)))) nil)
+     ((and (stringp message) (not (string-empty-p (string-trim message))))
+      (opencode-permission-command-summary message))
+     (t (when-let* ((groups (opencode--reasons-groups (plist-get permission :reasons))))
+          (mapconcat
+           (lambda (group)
+             (let* ((rule (car group))
+                    (shown (cdr group))
+                    (resource (alist-get 'resource (car shown))))
+               (format "%s: %s%s"
+                       (if rule (format "rule \"%s\"" (alist-get 'resource rule)) "no rule allows")
+                       (if (equal resource "*")
+                           (or (plist-get permission :title) resource)
+                         (opencode-permission-command-summary resource))
+                       (if (cdr shown) (format " (+%d)" (length (cdr shown))) ""))))
+           groups "; "))))))
 
 (defun opencode-permission-reasons-text (reasons &optional command)
   "Return the text explaining why a request with REASONS asks, or nil.
@@ -288,13 +297,14 @@ whose line names it, shows this under it."
          (message (and (stringp message) (not (string-empty-p (string-trim message))) (string-trim message))))
     (string-trim
      (concat
-      (opencode-fontify-as
-       (concat (cond (reasons (string-trim-left reasons "\n+"))
-                     (message "Approval required")
-                     (t (concat "Approval required\n  " (plist-get permission :action))))
-               (when message (concat "\n  " message))
-               "\n\n")
-       'verbatim)
+      (unless (opencode--permission-headline metadata)
+        (opencode-fontify-as
+         (concat (cond (reasons (string-trim-left reasons "\n+"))
+                       (message "Approval required")
+                       (t (concat "Approval required\n  " (plist-get permission :action))))
+                 (when message (concat "\n  " message))
+                 "\n\n")
+         'verbatim))
       (cond
        ((and (equal tool "shell") command)
         (concat (opencode-shell-command-display command)
@@ -582,10 +592,11 @@ DECISION and MESSAGE are the answer the service took."
   "Accept the request and save its patterns."
   :transient nil
   :description (lambda ()
-                 (format "Accept always (%s)"
-                         (string-join (or (plist-get (plist-get opencode--permission-transient-state :permission) :save)
-                                          '("this request"))
-                                      ", ")))
+                 (let* ((permission (plist-get opencode--permission-transient-state :permission))
+                        (scope (alist-get 'approvalScope (plist-get permission :metadata))))
+                   (format "Accept always (%s)"
+                           (or (and (stringp scope) scope)
+                               (string-join (or (plist-get permission :save) '("this request")) ", ")))))
   (interactive)
   (opencode--permission-transient-act #'opencode-permission-reply 'always))
 
