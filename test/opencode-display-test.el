@@ -621,6 +621,56 @@ So is a queued one whose service closed before it started."
             (should (= called 2))
             (should-not (opencode-catalog-pending-p 'model other))))))))
 
+(ert-deftest opencode-test-catalog-unreadable-answer-fails ()
+  "An answer the fetch cannot read fails it, so the next caller fetches again.
+A signal before the fetch settled once kept its waiters: every later
+caller joined them, and none fetched."
+  (opencode-test-with-server
+    (let* ((body "oops")
+           (opencode-test-routes
+            (cons (list 'get "\\`/api/provider\\'" (lambda (_) (if body body '((data ((id . "p")))))))
+                  (opencode-test-display-routes)))
+           (failure nil)
+           (received nil))
+      (opencode-catalog-fetch 'provider (lambda (_) (ert-fail "Fetched")) opencode-test-workspace
+                              (lambda (error) (setq failure error)))
+      (should (string-match-p "cannot read the answer" (opencode-error-describe failure)))
+      (should-not (opencode-catalog-pending-p 'provider opencode-test-workspace))
+      (setq body nil)
+      (opencode-catalog-fetch 'provider (lambda (catalog) (setq received catalog)) opencode-test-workspace)
+      (should (equal received '(((id . "p")))))
+      (should (length= (opencode-test-catalog-paths) 2)))))
+
+(ert-deftest opencode-test-catalog-waiter-error-spares-others ()
+  "A waiter signalling does not keep the other waiters of the fetch from their answer."
+  (opencode-test-with-server
+    (let ((opencode-test-routes
+           (cons (list 'get "\\`/api/model\\'" (lambda (_) (cons :defer (lambda () (opencode-test-fixture "model.json")))))
+                 (opencode-test-display-routes)))
+          (called nil))
+      (opencode-catalog-fetch 'model (lambda (_) (error "Broken waiter")) opencode-test-workspace)
+      (opencode-catalog-fetch 'model (lambda (_) (push 'second called)) opencode-test-workspace)
+      ;; ERT sets `debug-on-error', which `with-demoted-errors' lets through.
+      (let ((inhibit-message t)
+            (debug-on-error nil))
+        (opencode-test-release))
+      (should (equal called '(second)))
+      (should-not (opencode-catalog-pending-p 'model opencode-test-workspace)))))
+
+(ert-deftest opencode-test-catalog-request-signal-fails-later ()
+  "A request signalling as it is made fails the fetch, after the caller's call returns."
+  (opencode-test-with-server
+    (let ((failure nil))
+      (opencode-test-with-held-timers
+        (cl-letf (((symbol-function 'opencode-request) (lambda (&rest _) (error "No request"))))
+          (opencode-catalog-fetch 'model (lambda (_) (ert-fail "Fetched")) opencode-test-workspace
+                                  (lambda (error) (setq failure error))))
+        (should-not failure)
+        (should (opencode-catalog-pending-p 'model opencode-test-workspace))
+        (opencode-test-run-timers)
+        (should (string-match-p "No request" (opencode-error-describe failure)))
+        (should-not (opencode-catalog-pending-p 'model opencode-test-workspace))))))
+
 (defun opencode-test-gone-routes (gone)
   "Return the display routes, answering for location GONE that it does not exist."
   (cons (list 'get "\\`/api/\\(?:agent\\|model\\|provider\\)\\'"
