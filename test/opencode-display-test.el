@@ -621,6 +621,23 @@ So is a queued one whose service closed before it started."
             (should (= called 2))
             (should-not (opencode-catalog-pending-p 'model other))))))))
 
+(ert-deftest opencode-test-catalog-locations ()
+  "The locations with a cached catalog come current first, stale next, gone never."
+  (opencode-test-with-server
+    (let* ((current (opencode-test-other-location))
+           (stale (opencode-normalize-directory opencode-test-workspace))
+           (gone (opencode-test-other-location))
+           (opencode-test-routes (opencode-test-display-routes)))
+      (should-not (opencode-catalog-locations 'model))
+      (dolist (directory (list stale gone))
+        (opencode-catalog-fetch 'model #'ignore directory))
+      (opencode-test-dispatch '(((type . "server.connected") (data))))
+      (opencode-catalog-fetch 'model #'ignore current)
+      (let ((inhibit-message t))
+        (opencode--location-missing gone (opencode-error--make :status 404 :message "Location not found")))
+      (should (equal (opencode-catalog-locations 'model) (list current stale)))
+      (should-not (opencode-catalog-locations 'provider)))))
+
 (ert-deftest opencode-test-catalog-unreadable-answer-fails ()
   "An answer the fetch cannot read fails it, so the next caller fetches again.
 A signal before the fetch settled once kept its waiters: every later

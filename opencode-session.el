@@ -383,6 +383,22 @@ likely still current; see `opencode-catalog-ensure'."
   (not (eq (gethash (opencode--catalog-key kind directory) (opencode-sv opencode--catalogs) 'missing)
            'missing)))
 
+(defun opencode-catalog-locations (kind)
+  "Return the locations whose KIND catalog is cached, as normalized directories.
+Those whose catalog is current come first, then those whose catalog the
+stream's reopening left stale.  A location the service said does not
+exist is left out.  Callers lacking one location's catalog may offer
+another's meanwhile: locations differ only by their own configuration."
+  (let (current stale)
+    (maphash (lambda (key _)
+               (when (and (eq (cdr key) kind)
+                          (not (eq (gethash (car key) (opencode-sv opencode--missing-locations)) t)))
+                 (if (gethash key (opencode-sv opencode--catalog-stale))
+                     (push (car key) stale)
+                   (push (car key) current))))
+             (opencode-sv opencode--catalogs))
+    (nconc (nreverse current) (nreverse stale))))
+
 (defun opencode-catalog-location-generation (&optional directory)
   "Return the count of changes of the catalogs of DIRECTORY.
 It grows whenever `opencode-catalog-changed-functions' run for
