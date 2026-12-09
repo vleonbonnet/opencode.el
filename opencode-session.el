@@ -515,57 +515,85 @@ A location's catalogs fill in shortly after its first request, so an
 empty answer is asked again before being cached.  A location the
 service says does not exist is remembered (see
 `opencode-location-missing-p'): displays waiting are not told, and no
-display asks for its catalogs again until the stream reopens."
+display asks for its catalogs again until the stream reopens.
+
+The fetch always settles: an error before it does, such as an answer
+that cannot be read, fails it, and an error of one waiter does not keep
+the others from being called.  A key whose fetch never settled would
+keep its waiters, and every later caller would join them without
+fetching."
   (let ((epoch (opencode-sv opencode--catalog-epoch))
         (directory (car key))
         (kind (cdr key))
-        (service (opencode--remote-service)))
+        (path (alist-get (cdr key) opencode--catalog-paths))
+        (service (opencode--remote-service))
+        (settled nil))
     (cl-labels ((settle (function)
+                  (setq settled t)
                   (let ((waiters (nreverse (gethash key (opencode-sv opencode--catalog-waiters)))))
                     (remhash key (opencode-sv opencode--catalog-waiters))
                     ;; Its slot is free for the fetches queued.
                     (opencode--catalog-schedule)
-                    (funcall function waiters)
+                    (dolist (waiter waiters)
+                      (with-demoted-errors "OpenCode catalog waiter: %S"
+                        (funcall function waiter)))
                     (opencode--catalog-settled key)))
+                (broken (err)
+                  (opencode-error--make :method 'get :path path
+                                        :message (format "cannot read the answer: %s"
+                                                         (error-message-string err))))
+                (guarded (handler)
+                  ;; A callback signalling before `settle' would leave the key wedged.
+                  (lambda (value)
+                    (condition-case err
+                        (funcall handler value)
+                      (error (if settled
+                                 (signal (car err) (cdr err))
+                               (fail (broken err)))))))
+                (arrive (response retries)
+                  (let ((data (opencode-request-data response)))
+                    (if (and (null data) (> retries 0))
+                        (run-at-time 0.5 nil (lambda ()
+                                               (opencode-with-service service
+                                                 (fetch (1- retries)))))
+                      (opencode--location-back directory)
+                      (let ((changed (opencode--catalog-store key data epoch)))
+                        (when (gethash key (opencode-sv opencode--catalog-refetch))
+                          (remhash key (opencode-sv opencode--catalog-refetch))
+                          (puthash key t (opencode-sv opencode--catalog-stale))
+                          (opencode--catalog-enqueue key))
+                        (settle (lambda (waiter) (funcall (car waiter) data)))
+                        (when changed
+                          (opencode-state--run-hook 'opencode-catalog-changed-functions
+                                                    kind directory))))))
+                (fail (error)
+                  (let* ((gone (opencode-location-not-found-p error))
+                         (newly (and gone (opencode--location-missing directory error))))
+                    (remhash key (opencode-sv opencode--catalog-refetch))
+                    (puthash key t (opencode-sv opencode--catalog-failed))
+                    ;; Displays (`ignore') show identifiers for a location gone.
+                    (when (seq-some (lambda (waiter)
+                                      (and (null (cdr waiter))
+                                           (not (and gone (eq (car waiter) #'ignore)))))
+                                    (gethash key (opencode-sv opencode--catalog-waiters)))
+                      (with-demoted-errors "OpenCode catalog report: %S"
+                        (opencode-report-error (opencode-error-describe error))))
+                    (settle (lambda (waiter)
+                              (when (cdr waiter) (funcall (cdr waiter) error))))
+                    (when newly
+                      (opencode-state--run-hook 'opencode-catalog-changed-functions
+                                                kind directory))))
                 (fetch (retries)
-                  (opencode-request
-                   'get (alist-get kind opencode--catalog-paths)
-                   :directory directory :buffer nil
-                   :then (lambda (response)
-                           (let ((data (opencode-request-data response)))
-                             (if (and (null data) (> retries 0))
-                                 (run-at-time 0.5 nil (lambda ()
-                                                        (opencode-with-service service
-                                                          (fetch (1- retries)))))
-                               (opencode--location-back directory)
-                               (let ((changed (opencode--catalog-store key data epoch)))
-                                 (when (gethash key (opencode-sv opencode--catalog-refetch))
-                                   (remhash key (opencode-sv opencode--catalog-refetch))
-                                   (puthash key t (opencode-sv opencode--catalog-stale))
-                                   (opencode--catalog-enqueue key))
-                                 (settle (lambda (waiters)
-                                           (dolist (waiter waiters)
-                                             (funcall (car waiter) data))))
-                                 (when changed
-                                   (opencode-state--run-hook 'opencode-catalog-changed-functions
-                                                             kind directory))))))
-                   :else (lambda (error)
-                           (let* ((gone (opencode-location-not-found-p error))
-                                  (newly (and gone (opencode--location-missing directory error))))
-                             (remhash key (opencode-sv opencode--catalog-refetch))
-                             (puthash key t (opencode-sv opencode--catalog-failed))
-                             (settle (lambda (waiters)
-                                       ;; Displays (`ignore') show identifiers for a location gone.
-                                       (when (seq-some (lambda (waiter)
-                                                         (and (null (cdr waiter))
-                                                              (not (and gone (eq (car waiter) #'ignore)))))
-                                                       waiters)
-                                         (opencode-report-error (opencode-error-describe error)))
-                                       (dolist (waiter waiters)
-                                         (when (cdr waiter) (funcall (cdr waiter) error)))))
-                             (when newly
-                               (opencode-state--run-hook 'opencode-catalog-changed-functions
-                                                         kind directory)))))))
+                  (condition-case err
+                      (opencode-request
+                       'get path
+                       :directory directory :buffer nil
+                       :then (guarded (lambda (response) (arrive response retries)))
+                       :else (guarded #'fail))
+                    ;; Callers expect the fetch to settle later, never during their call.
+                    (error (run-at-time 0 nil (lambda ()
+                                                (opencode-with-service service
+                                                  (unless settled (fail (broken err))))))))))
       (fetch 2))))
 
 (defun opencode--catalog-join (key callback else)
