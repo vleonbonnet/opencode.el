@@ -32,6 +32,8 @@
 ;; Decoded JSON uses alists with symbol keys, lists for arrays, and nil
 ;; for both null and false.  Request bodies are encoded by
 ;; `json-serialize', so arrays must be vectors and false must be `:false'.
+;; A request whose answer goes back to the service in part asks for it
+;; read as it is encoded (:as `opencode-request-parse-exact').
 
 ;;; Code:
 
@@ -113,6 +115,16 @@ goes to `message'."
     (json-parse-buffer :object-type 'alist :array-type 'list
                        :null-object nil :false-object nil)))
 
+(defun opencode-request-parse-exact ()
+  "Parse the response body in the current buffer exactly, nil when empty.
+As `json-serialize' takes it back unchanged: objects are alists with
+symbol keys, arrays vectors, null is `:null' and false `:false'.  For
+the :as of `opencode-request', when part of an answer goes back to the
+service as it came, such as the JSON an automation's program is given."
+  (unless (= (point) (point-max))
+    (json-parse-buffer :object-type 'alist :array-type 'array
+                       :null-object :null :false-object :false)))
+
 (defun opencode-request--error (method path failure)
   "Return an `opencode-error' for METHOD on PATH from transport FAILURE."
   (let* ((body (opencode-transport-failure-body failure))
@@ -148,7 +160,7 @@ password."
 
 (cl-defun opencode-request (method path &key query body (directory (opencode-location))
                                    (then #'ignore) else timeout (buffer (current-buffer))
-                                   retried)
+                                   (as #'opencode-request--parse) retried)
   "Send METHOD on PATH and call THEN with the decoded response.
 The request goes to the current service (see `opencode-current-service'),
 and THEN and ELSE run for it.  QUERY is an alist of query parameters;
@@ -158,7 +170,10 @@ directory.  THEN and ELSE run in BUFFER when it is live, and are skipped
 once it is killed; BUFFER nil runs them in whatever buffer is current.
 ELSE receives an `opencode-error'; without ELSE, failures are reported
 with `opencode-report-error'.  TIMEOUT defaults to
-`opencode-request-timeout'.  RETRIED is internal."
+`opencode-request-timeout'.  AS decodes the response, called with no
+argument in a buffer holding its body, point at its start: as this
+file's commentary tells by default, or `opencode-request-parse-exact'.
+RETRIED is internal."
   (let ((origin buffer)
         (service (opencode--remote-service)))
     (cl-flet ((deliver (function value)
@@ -174,7 +189,7 @@ with `opencode-report-error'.  TIMEOUT defaults to
              (opencode-with-service service
                (opencode-request method path :query query :body body :directory directory
                                  :then then :else else :timeout timeout :buffer buffer
-                                 :retried retried)))
+                                 :as as :retried retried)))
            (lambda (message)
              (let ((error (opencode-error--make :method method :path path :message message)))
                (if else (deliver else error) (opencode-report-error (opencode-error-describe error))))))
@@ -190,7 +205,7 @@ with `opencode-report-error'.  TIMEOUT defaults to
                                 (and payload (cons "Content-Type" "application/json"))
                                 (and directory (opencode-request-directory-header directory))))
            :body (and payload (encode-coding-string payload 'utf-8))
-           :as #'opencode-request--parse
+           :as as
            :timeout (or timeout opencode-request-timeout)
            ;; A kept connection already had its chance to fail.
            :fresh retried
@@ -206,7 +221,7 @@ with `opencode-report-error'.  TIMEOUT defaults to
                              (setf (opencode-sv opencode-service-connection) nil)
                              (opencode-request method path :query query :body body
                                                :directory directory :then then :else else
-                                               :timeout timeout :buffer buffer :retried t))
+                                               :timeout timeout :buffer buffer :as as :retried t))
                          (let ((error (opencode-request--error method path failure)))
                            (opencode-request--log "ERROR %s" (opencode-error-describe error))
                            (if else
