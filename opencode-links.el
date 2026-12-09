@@ -51,6 +51,7 @@
 (require 'url-util)
 
 (declare-function org-link-open-from-string "ol" (s &optional arg))
+(declare-function org-link-types "ol" ())
 (defvar org-link-bracket-re)
 
 (defvar opencode-open-link-functions nil
@@ -151,24 +152,36 @@ of a table cell.  For example, a table renderer showing
           (opencode-mark-fontify beg label-beg 'hidden)
           (opencode-mark-fontify label-end finish 'hidden))))))
 
+(defconst opencode--browser-schemes '("http" "https" "ftp" "mailto" "news")
+  "URL schemes a browser opens, which `opencode--follow-url' leaves to `browse-url'.
+Org knows them too, but the user's Org may open them otherwise: an
+https link to a ticket could open in a ticket client.")
+
 (defun opencode--follow-url (button)
-  "Open BUTTON's local file in Emacs, or its external URL in a browser."
+  "Open BUTTON's local file in Emacs, its Org link with Org, or its URL in a browser.
+A URL whose scheme is an Org link type other than a browser's, such as
+agent-session: or id:, opens as the same Org link would: no browser
+claims those schemes, and macOS `open' would fail out of sight."
   (let* ((url (button-get button 'url))
          (parsed (url-generic-parse-url url))
          (scheme (url-type parsed)))
-    (if (or (null scheme)
-            (and (equal scheme "file")
-                 (member (url-host parsed) '(nil "" "localhost"))))
-        (let* ((file (url-unhex-string (url-filename parsed)))
-               (path (opencode-resolve-file-reference file))
-               (fragment (url-target parsed))
-               (line (if (and fragment (string-match "\\`L\\([1-9][0-9]*\\)\\'" fragment))
-                         (string-to-number (match-string 1 fragment))
-                       1)))
-          (unless path
-            (user-error "File not found: %s" file))
-          (opencode-visit-file-location (cons path line)))
-      (browse-url url))))
+    (cond
+     ((or (null scheme)
+          (and (equal scheme "file")
+               (member (url-host parsed) '(nil "" "localhost"))))
+      (let* ((file (url-unhex-string (url-filename parsed)))
+             (path (opencode-resolve-file-reference file))
+             (fragment (url-target parsed))
+             (line (if (and fragment (string-match "\\`L\\([1-9][0-9]*\\)\\'" fragment))
+                       (string-to-number (match-string 1 fragment))
+                     1)))
+        (unless path
+          (user-error "File not found: %s" file))
+        (opencode-visit-file-location (cons path line))))
+     ((and (not (member scheme opencode--browser-schemes))
+           (progn (require 'ol) (member scheme (org-link-types))))
+      (org-link-open-from-string (format "[[%s]]" url)))
+     (t (browse-url url)))))
 
 (defun opencode--buttonize-markdown-links (start end)
   "Turn `[label](url)' Markdown links between START and END into buttons."

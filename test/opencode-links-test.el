@@ -112,6 +112,26 @@ BINDINGS is a list (SESSION) of the variable bound to the session's ID."
     (should (equal (mapcar #'car (opencode-test-links)) '("https://d.example")))
     (should (button-get (button-at (opencode-test-find "https://d.example")) 'org-link))))
 
+(ert-deftest opencode-test-markdown-link-of-org-type ()
+  "A Markdown link whose scheme Org knows opens through Org, unless a browser's.
+No browser claims a scheme such as agent-session:, while Org opens it as
+the bracketed Org link of the same target.  Web links, and schemes Org
+does not know, still go to `browse-url'."
+  (require 'ol)
+  (let ((org-link-parameters (copy-sequence org-link-parameters)))
+    (org-link-set-parameters "opencode-test-session" :follow #'ignore)
+    (opencode-test-with-answer (session)
+      (opencode-test-answer session "msg_md_org"
+                            (concat "See [the session](opencode-test-session://core/opencode/ses_X),"
+                                    " [the docs](https://example.com/docs) and [the call](zoommtg://zoom.us/join)."))
+      (let (opened browsed)
+        (cl-letf (((symbol-function 'org-link-open-from-string) (lambda (link &rest _) (push link opened)))
+                  ((symbol-function 'browse-url) (lambda (url &rest _) (push url browsed))))
+          (dolist (label '("the session" "the docs" "the call"))
+            (push-button (1+ (opencode-test-find label)))))
+        (should (equal opened '("[[opencode-test-session://core/opencode/ses_X]]")))
+        (should (equal (nreverse browsed) '("https://example.com/docs" "zoommtg://zoom.us/join")))))))
+
 (ert-deftest opencode-test-bare-url-in-code ()
   "URLs in code spans and code blocks are links, which keep their code faces."
   (opencode-test-with-answer (session)
