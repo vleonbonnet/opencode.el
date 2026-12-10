@@ -1198,14 +1198,17 @@ AGENT nil stands for DIRECTORY's default agent."
 
 (defun opencode-last-model (&optional directory)
   "Return the last model of the service in DIRECTORY, a model reference, or nil.
-It is the model chosen last in any client of the service, the TUI's
-model picker as much as Emacs (see `opencode-record-model'), as the
-service resolves it in DIRECTORY (`GET /api/experimental/model/last'):
-when its provider does not offer it there, the same model through
-another provider, else nil.  A new session runs it when given neither a model
-nor an agent pinning one.  It is read from the cache, as catalogs are,
-and nil until fetched; the fetch starts in the background (see
-`opencode-catalog-ensure').  A service without that route has none."
+It is the model chosen last in DIRECTORY's project, in any client of
+the service, the TUI's model picker as much as Emacs (see
+`opencode-record-model'), else, for a project that chose none, the
+model chosen last anywhere, as the service resolves it in DIRECTORY
+\(`GET /api/experimental/model/last'): when its provider does not offer
+it there, the same model through another provider, else nil.  The
+worktrees of a repository are one project.  A new session runs it when
+given neither a model nor an agent pinning one.  It is read from the
+cache, as catalogs are, and nil until fetched; the fetch starts in the
+background (see `opencode-catalog-ensure').  A service without that
+route has none."
   (opencode-catalog-ensure 'last directory))
 
 (defun opencode-new-session-model (agent &optional directory)
@@ -1220,7 +1223,8 @@ asks the service for its last model anew."
       (opencode-last-model directory)))
 
 (defun opencode--last-models-stale ()
-  "Fetch again the cached last models of every location: one choice changes them all."
+  "Fetch again the cached last models of every location.
+One choice changes those of every project that chose none."
   (maphash (lambda (key _)
              (when (eq (cdr key) 'last)
                (puthash key t (opencode-sv opencode--catalog-stale))
@@ -1228,10 +1232,11 @@ asks the service for its last model anew."
            (opencode-sv opencode--catalogs)))
 
 (defun opencode-record-model (model &optional directory)
-  "Make MODEL, a model reference, the last model of the service of DIRECTORY.
-New sessions of every client of the service start on it from then on
-\(see `opencode-last-model'), its variant included.  The service keeps
-it, where its TUI keeps the models picked there.  A service without the
+  "Make MODEL, a model reference, the last model of DIRECTORY's project.
+New sessions of every client of the service start on it there from then
+on, its variant included, and in the projects that chose none (see
+`opencode-last-model').  The service keeps it for the project, and
+where its TUI keeps the models picked there.  A service without the
 route, stock or older, records nothing, silently; another failure is
 reported in the echo area."
   (opencode-request
@@ -1252,7 +1257,7 @@ MODEL, the session runs the model AGENT pins, AGENT nil standing for
 DIRECTORY's default agent, else the service's last model, asked anew
 \(see `opencode-last-model'), else none, the service then deciding.  A
 MODEL given is chosen, unless PICK is nil: once the session exists, it
-becomes the service's last model (see `opencode-record-model').
+becomes the last model of DIRECTORY's project (see `opencode-record-model').
 CALLBACK runs in the new buffer with its info; ELSE receives the
 `opencode-error' of a failed request, which is otherwise reported.
 NO-DISPLAY leaves every window alone."
@@ -4395,11 +4400,12 @@ service would select any name.  Without ELSE, failures are reported."
 (cl-defun opencode-switch-model (model &key (pick t) then else)
   "Switch this session to MODEL, a model reference, and make it the last model.
 Once the service took the switch, MODEL becomes the model new sessions
-of every client of the service start on (see `opencode-record-model'),
-unless PICK is nil, as for an agent's pin.  THEN runs in the buffer once
-the service took the switch; ELSE receives the `opencode-error' of a
-refused one, which is otherwise reported.  The buffer records MODEL at
-once, as the selection event may trail the reply."
+of every client start on in the session's project (see
+`opencode-record-model'), unless PICK is nil, as for an agent's pin.
+THEN runs in the buffer once the service took the switch; ELSE
+receives the `opencode-error' of a refused one, which is otherwise
+reported.  The buffer records MODEL at once, as the selection event
+may trail the reply."
   (opencode--require-session)
   (if (opencode-same-model-p model opencode-session-model)
       (progn
