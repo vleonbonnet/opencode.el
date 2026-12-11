@@ -89,6 +89,58 @@
           (should-not (plist-get (opencode-block-data block) :waiting-summary))
           (should-not (plist-get (opencode-block-data block) :permission-display)))))))
 
+(ert-deftest opencode-test-permission-opens-its-block ()
+  "A pending permission opens its block, or a program's waiting child, and closes what it opened once answered."
+  (opencode-test-with-server
+    (let* ((id (opencode-test-scenario "text"))
+           (buffer (opencode-test-open-empty id))
+           (request (lambda (permission call action)
+                      `((id . ,permission) (sessionID . ,id) (action . ,action) (resources "*")
+                        (source (type . "tool") (messageID . "msg_open") (id . ,call))
+                        (metadata (input (channel . "C1") (text . "hi")))))))
+      (with-current-buffer buffer
+        ;; A direct call: collapsed, opened while it waits, collapsed once answered.
+        (opencode-tool-start "call_direct" "slack_post" '((channel . "C1") (text . "hi")) "running")
+        (let ((block (opencode-block "call_direct")))
+          (should-not (overlay-get block 'opencode-expanded))
+          (opencode-permission-queue (funcall request "per_direct" "call_direct" "slack_post"))
+          (should (overlay-get block 'opencode-expanded))
+          (should (string-prefix-p "Approval required" (substring-no-properties (opencode--expanded-content block))))
+          ;; A redraw while it waits does not open it again once the user closed it.
+          (opencode-collapse-block block)
+          (opencode-refresh-tool-blocks "slack_post")
+          (should-not (overlay-get block 'opencode-expanded))
+          (opencode-expand-block block)
+          (opencode-permission-reply (car opencode-pending-permissions) 'once)
+          (should-not (overlay-get block 'opencode-expanded)))
+        ;; A block open before the request stays open after it.
+        (opencode-tool-start "call_open" "slack_post" '((channel . "C1") (text . "hi")) "running")
+        (let ((block (opencode-block "call_open")))
+          (opencode-expand-block block)
+          (opencode-permission-queue (funcall request "per_open" "call_open" "slack_post"))
+          (opencode-permission-reply (car opencode-pending-permissions) 'once)
+          (should (overlay-get block 'opencode-expanded)))
+        ;; A program's call: the child waiting opens, and closes once answered.
+        (opencode-tool-start "call_program" "execute" '((code . "return await tools.slack.post({})")) "running")
+        (opencode-tool-update "call_program" :metadata '((toolCalls ((tool . "slack.post") (status . "running")
+                                                                     (input (channel . "C1") (text . "hi"))))))
+        (let ((block (opencode-block "call_program")))
+          (cl-flet ((call () (car (overlay-get block 'opencode-children))))
+            (should-not (overlay-get (call) 'opencode-expanded))
+            (opencode-permission-queue (funcall request "per_program" "call_program" "slack_post"))
+            (should (overlay-get (call) 'opencode-expanded))
+            (let ((permission (car opencode-pending-permissions)))
+              ;; A reply the service refuses puts the request back, open again.
+              (let ((opencode-test-routes
+                     (cons (list 'post "/permission/[^/]+/reply\\'" (lambda (_) (list :error 500 "refused")))
+                           opencode-test-routes)))
+                (opencode-permission-reply permission 'once))
+              (should (memq permission opencode-pending-permissions))
+              (should (overlay-get (call) 'opencode-expanded))
+              (opencode-permission-reply permission 'once))
+            (should-not (overlay-get (call) 'opencode-expanded))
+            (should (overlay-get block 'opencode-expanded))))))))
+
 (ert-deftest opencode-test-permission-one-line-authorization ()
   "Use the supplied headline once and keep the script in the expanded call."
   (let* ((text "Authorize reading claim dates on Claims (example.com)")

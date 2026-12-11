@@ -366,16 +366,56 @@ program's, which names the call's tool (:waiting-action) and input."
                          (plist-get permission :title)
                          (if-let* ((why (plist-get permission :why))) (concat ", " why) "")
                          (opencode-command-keys 'opencode-respond)))
+    (unless (plist-get permission :shown)
+      (plist-put permission :shown t)
+      (opencode--permission-open overlay))
     overlay))
 
+(defun opencode--permission-open (overlay)
+  "Expand block OVERLAY, which a permission marks, to show the request.
+A code mode program's block opens the child waiting on it.  What was
+collapsed and is opened here is noted on OVERLAY, to be collapsed again
+once the request is answered (`opencode--permission-close')."
+  (opencode-call-preserving-viewport
+   (overlay-buffer overlay)
+   (lambda ()
+     (unless (overlay-get overlay 'opencode-expanded)
+       (opencode-expand-block overlay)
+       (overlay-put overlay 'opencode-permission-opened t))
+     (when-let* (((opencode-execute-container-p (opencode-block-data overlay)))
+                 (child (seq-find (lambda (child) (plist-get (opencode-block-data child) :waiting))
+                                  (overlay-get overlay 'opencode-children)))
+                 ((not (overlay-get child 'opencode-expanded))))
+       (opencode-expand-block child)
+       (overlay-put overlay 'opencode-permission-opened-child (overlay-get child 'opencode-child-key))))))
+
+(defun opencode--permission-close (overlay)
+  "Collapse what `opencode--permission-open' opened of block OVERLAY.
+Its waiting child, noted by key, is dropped from the children the
+program's block draws open, which its redraw then shows collapsed; the
+block itself collapses once redrawn."
+  (when-let* ((key (overlay-get overlay 'opencode-permission-opened-child)))
+    (overlay-put overlay 'opencode-permission-opened-child nil)
+    (overlay-put overlay 'opencode-open-children
+                 (remq key (overlay-get overlay 'opencode-open-children))))
+  (lambda ()
+    (when (overlay-get overlay 'opencode-permission-opened)
+      (overlay-put overlay 'opencode-permission-opened nil)
+      (opencode-call-preserving-viewport (overlay-buffer overlay)
+                                         (lambda () (opencode-collapse-block overlay))))))
+
 (defun opencode--permission-clear-block (permission)
-  "Clear the waiting mark of PERMISSION's tool block."
+  "Clear the waiting mark of PERMISSION's tool block, and close what it opened.
+A reply that fails puts PERMISSION back, to be shown open again."
+  (plist-put permission :shown nil)
   (when-let* ((overlay (opencode--permission-block permission)))
     (when (eq (plist-get (opencode-block-data overlay) :waiting-kind) 'permission)
-      (opencode-block-update overlay :waiting nil :waiting-kind nil :waiting-description nil
-                             :waiting-summary nil :waiting-action nil :waiting-input nil
-                             :permission-display nil)
-      (overlay-put overlay 'help-echo nil))))
+      (let ((collapse (opencode--permission-close overlay)))
+        (opencode-block-update overlay :waiting nil :waiting-kind nil :waiting-description nil
+                               :waiting-summary nil :waiting-action nil :waiting-input nil
+                               :permission-display nil)
+        (overlay-put overlay 'help-echo nil)
+        (funcall collapse)))))
 
 (defun opencode--permission-fallback (permission)
   "Write PERMISSION's fallback line, for a request whose block is not shown."
