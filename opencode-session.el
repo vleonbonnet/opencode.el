@@ -704,24 +704,39 @@ stream, THEN is not called: see `opencode-catalog-pending-p'."
     (unless (eq cached 'missing) cached)))
 
 (defun opencode--invalidate-catalog (event)
-  "Fetch again the catalogs EVENT says changed in its location.
-Displays keep the cached ones until the new ones arrive, and a fetch
-running may answer from before the change, so another follows it."
-  (when-let* ((directory (opencode-event-directory event))
-              (kinds (pcase (alist-get 'type event)
+  "Fetch again the catalogs EVENT says changed, in its location or in every one.
+An event without a location, as the service sends when a model is
+chosen in any client, concerns every location whose catalogs are cached
+or being fetched.  Displays keep the cached ones until the new ones
+arrive, and a fetch running may answer from before the change, so
+another follows it."
+  (when-let* ((kinds (pcase (alist-get 'type event)
                        ("agent.updated" '(agent))
                        ((or "model.updated" "provider.updated" "integration.updated") '(model provider last variants))
                        ("command.updated" '(command)))))
-    (dolist (kind kinds)
-      (let ((key (cons directory kind)))
+    (let ((directory (opencode-event-directory event)))
+      (when directory
+        (opencode--location-back directory))
+      (dolist (key (if directory
+                       (mapcar (lambda (kind) (cons directory kind)) kinds)
+                     (opencode--catalog-keys kinds)))
         (remhash key (opencode-sv opencode--catalog-failed))
-        (opencode--location-back directory)
         (when (gethash key (opencode-sv opencode--catalog-waiters))
           (puthash key t (opencode-sv opencode--catalog-refetch)))
         (unless (opencode--catalog-missing-p key)
           (puthash key t (opencode-sv opencode--catalog-stale))
           (unless (gethash key (opencode-sv opencode--catalog-waiters))
             (opencode--catalog-enqueue key)))))))
+
+(defun opencode--catalog-keys (kinds)
+  "Return the keys of the catalogs of KINDS cached or being fetched, in any location."
+  (let ((keys nil))
+    (dolist (table (list (opencode-sv opencode--catalogs) (opencode-sv opencode--catalog-waiters)))
+      (maphash (lambda (key _)
+                 (when (memq (cdr key) kinds)
+                   (cl-pushnew key keys :test #'equal)))
+               table))
+    keys))
 
 (defun opencode--catalogs-connected (_event)
   "Mark every cached catalog stale when a stream opens: the service may have changed.
