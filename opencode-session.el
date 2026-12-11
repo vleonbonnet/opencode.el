@@ -361,10 +361,12 @@ afterwards."
 
 (defconst opencode--catalog-paths
   '((agent . "/api/agent") (model . "/api/model") (provider . "/api/provider")
-    (command . "/api/command") (last . "/api/experimental/model/last"))
+    (command . "/api/command") (last . "/api/experimental/model/last")
+    (variants . "/api/experimental/model/variants"))
   "Catalog kinds and their routes.
 The kind `last' is the service's last model in a location, a model
-reference or nil (see `opencode-last-model').")
+reference or nil (see `opencode-last-model'); `variants' the variant
+each model runs when chosen without one (see `opencode-saved-variant').")
 
 (defun opencode--catalog-key (kind directory)
   "Return the key of the KIND catalog of DIRECTORY, by default the current location.
@@ -708,7 +710,7 @@ running may answer from before the change, so another follows it."
   (when-let* ((directory (opencode-event-directory event))
               (kinds (pcase (alist-get 'type event)
                        ("agent.updated" '(agent))
-                       ((or "model.updated" "provider.updated" "integration.updated") '(model provider last))
+                       ((or "model.updated" "provider.updated" "integration.updated") '(model provider last variants))
                        ("command.updated" '(command)))))
     (dolist (kind kinds)
       (let ((key (cons directory kind)))
@@ -1211,6 +1213,20 @@ background (see `opencode-catalog-ensure').  A service without that
 route has none."
   (opencode-catalog-ensure 'last directory))
 
+(defun opencode-saved-variant (model &optional directory)
+  "Return the variant MODEL, a model reference, runs in DIRECTORY when chosen without one.
+It is the variant picked with MODEL in DIRECTORY's project, when MODEL
+is the project's last model, else the one saved for MODEL in any client
+of the service, as the TUI's model picker saves it (`GET
+/api/experimental/model/variants'); nil for MODEL's default.  It is
+read from the cache, which `opencode-catalog-fetch' of the kind
+`variants' fills, and nil until fetched: reading it fetches nothing, so
+that displays may read it as often as they redraw.  A service without
+that route has none."
+  (when-let* ((variant (alist-get (intern (format "%s/%s" (alist-get 'providerID model) (alist-get 'id model)))
+                                  (opencode-catalog 'variants directory))))
+    (format "%s" variant)))
+
 (defun opencode-new-session-model (agent &optional directory)
   "Return the model reference a new session of AGENT in DIRECTORY starts on.
 AGENT nil stands for DIRECTORY's default agent.  The model the agent
@@ -1223,10 +1239,10 @@ asks the service for its last model anew."
       (opencode-last-model directory)))
 
 (defun opencode--last-models-stale ()
-  "Fetch again the cached last models of every location.
+  "Fetch again the cached last models and saved variants of every location.
 One choice changes those of every project that chose none."
   (maphash (lambda (key _)
-             (when (eq (cdr key) 'last)
+             (when (memq (cdr key) '(last variants))
                (puthash key t (opencode-sv opencode--catalog-stale))
                (opencode--catalog-enqueue key)))
            (opencode-sv opencode--catalogs)))

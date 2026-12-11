@@ -582,6 +582,25 @@ decides what runs, and the list may be filling in."
           (let ((opencode-test-routes (cons session (opencode-test-last-routes none))))
             (should-not (assq 'model (created-body :agent "review")))))))))
 
+(ert-deftest opencode-test-saved-variant ()
+  "A model chosen without a variant runs the one the service saved for it, nil for its default.
+A choice makes every cached saved variant stale, as it does the last models."
+  (opencode-test-with-server
+    (let ((opencode-test-routes
+           (cons (list 'get "\\`/api/experimental/model/variants\\'"
+                       (lambda (_) '((data (github-copilot/claude-opus-5.5 . "high")))))
+                 (opencode-test-last-routes '((id . "claude-opus-5.5") (providerID . "github-copilot")))))
+          (key (cons (opencode-normalize-directory opencode-test-workspace) 'variants)))
+      (opencode-catalog-fetch 'variants #'ignore opencode-test-workspace)
+      (should (equal (opencode-saved-variant '((id . "claude-opus-5.5") (providerID . "github-copilot"))
+                                             opencode-test-workspace)
+                     "high"))
+      (should-not (opencode-saved-variant '((id . "claude-opus-5-5") (providerID . "prodsec-gateway"))
+                                          opencode-test-workspace))
+      (should-not (gethash key opencode--catalog-stale))
+      (opencode-record-model '((id . "claude-opus-5.5") (providerID . "github-copilot")) opencode-test-workspace)
+      (should (gethash key opencode--catalog-stale)))))
+
 (ert-deftest opencode-test-create-records-last-model ()
   "A session created on a model makes it the service's last model, unless told not to choose it.
 A session created on the last model or an agent's pin chooses nothing."
