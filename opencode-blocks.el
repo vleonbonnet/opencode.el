@@ -95,7 +95,8 @@ expansion, while its turn is the latest.  It closes as its turn becomes
 an earlier one and joins a group there, as a code mode program does;
 opened again, it shows the result.  A call of a code mode program shows
 it under its line in the program's block.  The text is read as Markdown
-unless marked with `opencode-fontify-as'.
+unless marked with `opencode-fontify-as'; a part of it marked with
+`opencode-editable' is text the user edits in place.
 
 A function may answer from what its package knows rather than from the
 call alone; `opencode-refresh-tool-blocks' then draws the calls again
@@ -1295,6 +1296,8 @@ indented would be that much too wide, and wrap."
         (overlay-put content-overlay 'priority (if indent 2 1))
         (overlay-put content-overlay 'opencode-summary overlay)
         (overlay-put overlay 'opencode-content-overlay content-overlay)
+        (when result
+          (opencode-make-editables position (overlay-end content-overlay)))
         (when (opencode-execute-container-p (opencode-block-data overlay))
           (opencode--attach-children overlay position))))))
 
@@ -1306,10 +1309,12 @@ those in a code mode program's child stay where they were in it.  A
 group's expansion is its blocks, which stay."
   (when (and (overlay-get overlay 'opencode-expanded)
              (not (opencode-group-p overlay)))
-    (let ((old (overlay-get overlay 'opencode-content-overlay))
-          (anchors (and (opencode-execute-container-p (opencode-block-data overlay))
-                        (opencode--expansion-anchors overlay)))
-          (inhibit-read-only t))
+    (let* ((old (overlay-get overlay 'opencode-content-overlay))
+           (anchors (and (opencode-execute-container-p (opencode-block-data overlay))
+                         (opencode--expansion-anchors overlay)))
+           (edited (and (overlayp old) (overlay-buffer old)
+                        (opencode-editables-save (overlay-start old) (overlay-end old))))
+           (inhibit-read-only t))
       ;; Told apart before the deletion, which brings the points of an
       ;; expansion ending the output to the process mark.
       (opencode-call-preserving-viewport
@@ -1320,11 +1325,17 @@ group's expansion is its blocks, which stay."
              (let ((start (overlay-start old))
                    (end (overlay-end old)))
                (delete-overlay old)
+               (opencode-delete-editables start end)
                (delete-region start end)
                (opencode--insert-expansion overlay start))
            (opencode--insert-expansion overlay (overlay-end overlay)))
          (opencode--refit-group-of overlay)))
-      (opencode--restore-anchors overlay anchors))))
+      (opencode--restore-anchors overlay anchors)
+      (when edited
+        (let ((new (overlay-get overlay 'opencode-content-overlay)))
+          (if (and (overlayp new) (overlay-buffer new))
+              (opencode-editables-restore edited (overlay-start new) (overlay-end new))
+            (opencode-editables-restore edited (point-min) (point-min))))))))
 
 (defun opencode-collapsible-at (position)
   "Return the collapsible summary overlay at POSITION, if any."
@@ -1378,11 +1389,15 @@ A group hides its blocks again."
       (if (and (overlayp content) (overlay-buffer content) pmark
                (< (overlay-start content) pmark (overlay-end content)))
           (message "Cannot collapse an expansion that contains later output")
+        ;; The user's edits of a text in it are kept before it goes.
+        (when (and (overlayp content) (overlay-buffer content))
+          (opencode-editables-commit-in (overlay-start content) (overlay-end content)))
         (opencode--delete-children overlay)
         (when (and (overlayp content) (overlay-buffer content))
           (let ((start (overlay-start content))
                 (end (overlay-end content)))
             (delete-overlay content)
+            (opencode-delete-editables start end)
             (delete-region start end)))
         (overlay-put overlay 'opencode-content-overlay nil)
         (overlay-put overlay 'opencode-expanded nil)

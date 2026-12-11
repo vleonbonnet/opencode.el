@@ -1194,7 +1194,7 @@ Output is before the process mark, or inserted at it with
 `inhibit-read-only', which every writer binds and typing never does."
   (when-let* ((process (get-buffer-process (current-buffer)))
               (pmark (marker-position (process-mark process))))
-    (or (< beg pmark)
+    (or (and (< beg pmark) (or inhibit-read-only (not (opencode--editable-change-p beg end))))
         (and inhibit-read-only (= beg end pmark)))))
 
 (defun opencode--undo-shift (list from delta seen)
@@ -1318,7 +1318,19 @@ It gets the `opencode-transcript' property, which session buffers read
 as `read-only', front-sticky and rear-nonsticky, whatever stickiness
 the text had for its other properties, which it keeps.  Text inserted
 in front of it later is protected after Comint marks it as output (see
-`opencode--protect-inserted')."
+`opencode--protect-inserted').  The text the user edits in a result
+stays editable (see `opencode-editable')."
+  (if-let* ((editables (and (< start end) (opencode--editables-in start end))))
+      (let ((pos start))
+        (dolist (overlay editables)
+          (opencode--protect-text pos (max pos (overlay-start overlay)))
+          (setq pos (max pos (overlay-end overlay))))
+        (opencode--protect-text pos end)
+        (mapc #'opencode--editable-guard editables))
+    (opencode--protect-text start end)))
+
+(defun opencode--protect-text (start end)
+  "Make the text from START to END read-only to the user, as `opencode-protect' does."
   (when (< start end)
     (with-silent-modifications
       (let ((pos start))
@@ -1353,8 +1365,11 @@ in front of it later is protected after Comint marks it as output (see
 (defun opencode--protect-inserted (beg end)
   "Make the text inserted from BEG to END in front of the transcript read-only.
 Comint marks such text as output, its stickiness with it, after the
-buffer's change hooks protected it: this one comes after Comint's."
-  (opencode-protect beg end))
+buffer's change hooks protected it: this one comes after Comint's.
+Text the user types at the end of a text of a result the user edits
+stays editable (see `opencode-editable')."
+  (unless (opencode--editable-change-p beg end)
+    (opencode-protect beg end)))
 
 (defun opencode--protect-change (beg end old-length)
   "Make the text written from BEG to END in place of OLD-LENGTH characters read-only.
@@ -1365,7 +1380,8 @@ properties alone, which keeps the text, keeps its protection."
   (when-let* (((/= old-length (- end beg)))
               (process (get-buffer-process (current-buffer)))
               (pmark (marker-position (process-mark process)))
-              ((< beg pmark)))
+              ((< beg pmark))
+              ((not (opencode--editable-change-p beg end))))
     (opencode-protect beg (min end pmark))))
 
 (defun opencode-protect-transcript ()
@@ -1403,7 +1419,8 @@ showed already a slice at a time, the first at once (see
 `opencode--protect-from')."
   (unless (memq #'opencode--protect-change after-change-functions)
     (opencode-read-only-setup)
-    (opencode--protect-from (copy-marker (point-min)))))
+    (opencode--protect-from (copy-marker (point-min))))
+  (opencode-editable-setup))
 
 (defcustom opencode-transcript-quiet-commands
   '((self-insert-command . insert) (opencode-electric-slash . insert)
@@ -1453,7 +1470,8 @@ The command is replaced by `ignore', which says nothing.  For the
 buffer's `pre-command-hook'."
   (when-let* ((process (get-buffer-process (current-buffer)))
               (start (opencode--transcript-edit-start))
-              ((< start (marker-position (process-mark process)))))
+              ((< start (marker-position (process-mark process))))
+              ((not (opencode--editable-edit-p start))))
     (setq this-command #'ignore)))
 
 (defun opencode-read-only-setup ()
@@ -1473,7 +1491,301 @@ transcript into the input leaves it editable."
     (setq-local yank-excluded-properties (cons 'opencode-transcript yank-excluded-properties)))
   (add-hook 'after-change-functions #'opencode--protect-change nil t)
   (add-hook 'pre-command-hook #'opencode--quiet-transcript-edit nil t)
-  (setq-local kill-read-only-ok t))
+  (setq-local kill-read-only-ok t)
+  (opencode-editable-setup))
+
+;;;; Text the user edits in the transcript
+
+;; A package may show text the user edits in place, in what a call
+;; shows as its result (see `opencode-tool-result-functions'): a draft
+;; its agent wrote, which the user corrects before it goes.  The rest
+;; of the transcript stays read-only.  The package marks the text with
+;; `opencode-editable'; once written, an overlay holds it, its text
+;; unprotected, and the newline after it protected but not
+;; front-sticky, so that the user types at its end but never joins it
+;; to what follows.  The user's edits are the package's to keep: they
+;; are handed to its :commit function as point leaves the text, after
+;; `opencode-editable-commit-delay' seconds idle, before its block
+;; closes and before the buffer is killed.  Until then the text is
+;; dirty, and a block drawn again puts the user's text back in place of
+;; the package's, by its :id, points staying where they were in it.
+
+(defface opencode-editable
+  '((t :inherit secondary-selection :extend t))
+  "Face of the text the user edits in a result."
+  :group 'opencode)
+
+(defcustom opencode-editable-commit-delay 1.0
+  "Seconds idle after which the user's edits of a text in a result are kept.
+See `opencode-editable'."
+  :type 'number
+  :group 'opencode)
+
+(defvar-keymap opencode-editable-map
+  :doc "Keys of the text the user edits in a result, below the package's own."
+  "RET" #'newline
+  "<return>" #'newline)
+
+(defvar-local opencode--editable-pending nil
+  "The overlays of texts the user edited, whose edits are not kept yet.")
+
+(defvar-local opencode--editable-timer nil
+  "The idle timer keeping the user's edits of this buffer's texts, or nil.")
+
+(defun opencode-editable (text &rest properties)
+  "Return TEXT marked as text the user edits where a call's result shows it.
+For a function of `opencode-tool-result-functions'.  The text returned
+ends with a newline, which stays after the text whatever the user
+does to it.  PROPERTIES are:
+
+ :id      what names the text across drawings, compared with `equal':
+          a block drawn again while the user's edits of the text are
+          not kept puts them back in place of TEXT, and keeps the
+          points in it where they were.
+ :commit  a function called with the text, in the session buffer, to
+          keep the user's edits: once point leaves the text, after
+          `opencode-editable-commit-delay' seconds idle, before its
+          block closes and before the buffer is killed.
+ :editing a function called with t, in the session buffer, as the user
+          begins to change the text, and with nil once the edits were
+          given to :commit.
+ :keymap  a keymap active over the text, before `opencode-editable-map'.
+ :face    the face the text shows in, `opencode-editable' by default.
+
+TEXT shows as written, never read as Markdown nor made links."
+  (let ((spec (list :id (plist-get properties :id)
+                    :commit (plist-get properties :commit)
+                    :editing (plist-get properties :editing)
+                    :keymap (plist-get properties :keymap)
+                    :face (or (plist-get properties :face) 'opencode-editable))))
+    (apply #'propertize (concat text "\n") (opencode--editable-properties spec))))
+
+(defun opencode--editable-properties (spec)
+  "Return the text properties of the text the user edits, of SPEC."
+  (list 'opencode-editable spec 'opencode-fontify 'verbatim 'opencode-no-links t))
+
+(defun opencode--editable-p (overlay)
+  "Return non-nil when OVERLAY holds text the user edits."
+  (and (overlay-get overlay 'opencode-editable) (overlay-buffer overlay) t))
+
+(defun opencode--editables-in (start end)
+  "Return the overlays of the texts the user edits from START to END, in order."
+  (sort (seq-filter (lambda (overlay)
+                      (and (opencode--editable-p overlay)
+                           (<= start (overlay-start overlay)) (<= (overlay-end overlay) end)))
+                    (overlays-in start end))
+        :key #'overlay-start))
+
+(defun opencode-editable-at (position)
+  "Return the overlay of the text the user edits at POSITION, or nil.
+POSITION is in it from its start to its end, both included."
+  (seq-find (lambda (overlay)
+              (and (opencode--editable-p overlay)
+                   (<= (overlay-start overlay) position (overlay-end overlay))))
+            (overlays-in (max (point-min) (1- position)) (min (point-max) (1+ position)))))
+
+(defun opencode-editable-find (id)
+  "Return the overlay of the text the user edits named ID in this buffer, or nil."
+  (seq-find (lambda (overlay) (equal (opencode-editable-id overlay) id))
+            (opencode--editables-in (point-min) (point-max))))
+
+(defun opencode-editable-id (overlay)
+  "Return the :id of the text OVERLAY holds."
+  (plist-get (overlay-get overlay 'opencode-editable) :id))
+
+(defun opencode-editable-text (overlay)
+  "Return the text OVERLAY holds, as the user left it."
+  (buffer-substring-no-properties (overlay-start overlay) (overlay-end overlay)))
+
+(defun opencode-editable-dirty-p (overlay)
+  "Return non-nil when the user's edits of OVERLAY's text are not kept yet."
+  (overlay-get overlay 'opencode-editable-dirty))
+
+(defun opencode--editable-change-p (beg end)
+  "Return non-nil when changing BEG..END changes the text of one overlay the user edits."
+  (and (seq-find (lambda (overlay) (<= (overlay-start overlay) beg end (overlay-end overlay)))
+                 (seq-filter #'opencode--editable-p
+                             (overlays-in (max (point-min) (1- beg)) (min (point-max) (1+ end)))))
+       t))
+
+(defun opencode--editable-edit-p (start)
+  "Return non-nil when an edit beginning at START edits a text the user edits."
+  (and (opencode-editable-at start) t))
+
+(defun opencode--editable-guard (overlay)
+  "Let the user type at the end of OVERLAY's text, but not delete the newline after it.
+That newline keeps its read-only protection, without its front-stickiness."
+  (let ((pos (overlay-end overlay)))
+    (when (< pos (point-max))
+      (let ((sticky (get-text-property pos 'front-sticky)))
+        (when (or (eq sticky t) (memq 'read-only sticky))
+          (with-silent-modifications
+            (put-text-property pos (1+ pos) 'front-sticky
+                               (and (listp sticky) (remq 'read-only sticky)))))))))
+
+(defun opencode-make-editables (start end)
+  "Make the texts `opencode-editable' marked from START to END editable by the user.
+Return their overlays, in order."
+  (let ((pos start)
+        (made nil))
+    (while (and (< pos end) (setq pos (text-property-not-all pos end 'opencode-editable nil)))
+      (let* ((spec (get-text-property pos 'opencode-editable))
+             (stop (next-single-property-change pos 'opencode-editable nil end))
+             (text-end (max pos (1- stop)))
+             (overlay (make-overlay pos text-end nil nil t)))
+        (overlay-put overlay 'opencode-editable spec)
+        (overlay-put overlay 'face (plist-get spec :face))
+        (overlay-put overlay 'priority 3)
+        (overlay-put overlay 'keymap (if-let* ((keymap (plist-get spec :keymap)))
+                                         (make-composed-keymap keymap opencode-editable-map)
+                                       opencode-editable-map))
+        (with-silent-modifications
+          (remove-list-of-text-properties pos text-end '(opencode-transcript)))
+        (opencode--editable-guard overlay)
+        (push overlay made)
+        (setq pos stop)))
+    (nreverse made)))
+
+(defun opencode-delete-editables (start end)
+  "Delete the overlays of the texts the user edits from START to END, whose text goes.
+An overlay emptied would take the text written in its place: it does
+not evaporate, as the user may empty a text to write it anew."
+  (dolist (overlay (opencode--editables-in start end))
+    (setq opencode--editable-pending (delq overlay opencode--editable-pending))
+    (delete-overlay overlay)))
+
+(defun opencode--editable-call (spec key &rest arguments)
+  "Call the function SPEC has as KEY with ARGUMENTS, reporting its failure."
+  (when-let* ((function (plist-get spec key)))
+    (with-demoted-errors "OpenCode: an edited text's function failed: %S"
+      (apply function arguments))))
+
+(defun opencode--editable-mark-dirty (overlay)
+  "Note that the user edited OVERLAY's text, and keep the edits later."
+  (unless (opencode-editable-dirty-p overlay)
+    (overlay-put overlay 'opencode-editable-dirty t)
+    (opencode--editable-call (overlay-get overlay 'opencode-editable) :editing t))
+  (cl-pushnew overlay opencode--editable-pending)
+  (when (timerp opencode--editable-timer)
+    (cancel-timer opencode--editable-timer))
+  (setq opencode--editable-timer
+        (run-with-idle-timer opencode-editable-commit-delay nil
+                             #'opencode--editable-idle (current-buffer))))
+
+(defun opencode--editable-changed (beg end _old-length)
+  "Note the user's change of BEG..END in a text the user edits.
+The text typed takes the text's properties, so that it shows and
+behaves as the rest.  For the buffer's `after-change-functions'."
+  (unless inhibit-read-only
+    (when-let* ((overlay (opencode-editable-at beg))
+                ((<= end (overlay-end overlay))))
+      (when (< beg end)
+        (with-silent-modifications
+          (remove-list-of-text-properties beg end '(opencode-transcript read-only))
+          (add-text-properties beg end (opencode--editable-properties
+                                        (overlay-get overlay 'opencode-editable)))))
+      (opencode--editable-mark-dirty overlay))))
+
+(defun opencode-editable-commit (&optional overlay)
+  "Give the user's edits of OVERLAY's text, or of every text of this buffer, to their package.
+Only edits not kept yet; see `opencode-editable'."
+  (let ((overlays (if overlay (list overlay) opencode--editable-pending)))
+    (setq opencode--editable-pending (seq-difference opencode--editable-pending overlays #'eq))
+    (when (and (null opencode--editable-pending) (timerp opencode--editable-timer))
+      (cancel-timer opencode--editable-timer)
+      (setq opencode--editable-timer nil))
+    (dolist (overlay overlays)
+      (when (and (overlay-buffer overlay) (opencode-editable-dirty-p overlay))
+        (overlay-put overlay 'opencode-editable-dirty nil)
+        (let ((spec (overlay-get overlay 'opencode-editable)))
+          (opencode--editable-call spec :commit (opencode-editable-text overlay))
+          (opencode--editable-call spec :editing nil))))))
+
+(defun opencode-editables-commit-in (start end)
+  "Give the user's edits of the texts from START to END to their packages."
+  (dolist (overlay (opencode--editables-in start end))
+    (when (opencode-editable-dirty-p overlay)
+      (opencode-editable-commit overlay))))
+
+(defun opencode--editable-idle (buffer)
+  "Keep the user's edits of BUFFER's texts, Emacs being idle."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq opencode--editable-timer nil)
+      (opencode-editable-commit))))
+
+(defun opencode--editable-left ()
+  "Keep the user's edits of the texts point left.  For `post-command-hook'."
+  (when opencode--editable-pending
+    (let ((here (opencode-editable-at (point))))
+      (dolist (overlay opencode--editable-pending)
+        (unless (eq overlay here)
+          (opencode-editable-commit overlay))))))
+
+(defun opencode--editable-kill ()
+  "Keep the user's edits of this buffer's texts, the buffer being killed."
+  (opencode-editable-commit))
+
+(defun opencode-editables-save (start end)
+  "Return what to put back of the texts the user edits from START to END once drawn again.
+For each text with an :id, (ID TEXT DIRTY OFFSETS SPEC): TEXT the
+user's, DIRTY when its edits are not kept yet, OFFSETS where points are
+in it, each (WINDOW . OFFSET), WINDOW nil for the buffer's point, and
+SPEC its specification.  See `opencode-editables-restore'."
+  (seq-keep
+   (lambda (overlay)
+     (when-let* ((id (opencode-editable-id overlay)))
+       (let* ((start (overlay-start overlay))
+              (end (overlay-end overlay))
+              (offsets (delq nil (cons (and (<= start (point) end) (cons nil (- (point) start)))
+                                       (mapcar (lambda (window)
+                                                 (let ((point (window-point window)))
+                                                   (and (<= start point end) (cons window (- point start)))))
+                                               (get-buffer-window-list nil nil t))))))
+         (when (or offsets (opencode-editable-dirty-p overlay))
+           (setq opencode--editable-pending (delq overlay opencode--editable-pending))
+           (list id (opencode-editable-text overlay) (opencode-editable-dirty-p overlay) offsets
+                 (overlay-get overlay 'opencode-editable))))))
+   (opencode--editables-in start end)))
+
+(defun opencode-editables-restore (saved start end)
+  "Put back SAVED, of `opencode-editables-save', in the texts the user edits from START to END.
+A text drawn again with the same :id gets the user's edits not kept
+yet, and the points that were in it.  The edits of a text no longer
+drawn are given to its package now."
+  (let ((found nil))
+    (dolist (overlay (opencode--editables-in start end))
+      (when-let* ((entry (assoc (opencode-editable-id overlay) saved)))
+        (push (car entry) found)
+        (pcase-let ((`(,_ ,text ,dirty ,offsets ,_) entry))
+          (when dirty
+            (let ((inhibit-read-only t)
+                  (from (overlay-start overlay)))
+              (save-excursion
+                (goto-char from)
+                (delete-region from (overlay-end overlay))
+                (insert (apply #'propertize text (opencode--editable-properties
+                                                  (overlay-get overlay 'opencode-editable)))))
+              (move-overlay overlay from (+ from (length text)))
+              (opencode--editable-guard overlay)
+              (opencode--editable-mark-dirty overlay)))
+          (pcase-dolist (`(,window . ,offset) offsets)
+            (let ((position (min (+ (overlay-start overlay) offset) (overlay-end overlay))))
+              (if (null window)
+                  (goto-char position)
+                (when (and (window-live-p window) (eq (window-buffer window) (current-buffer)))
+                  (set-window-point window position))))))))
+    (pcase-dolist (`(,id ,text ,dirty ,_ ,spec) saved)
+      (when (and dirty (not (member id found)))
+        (opencode--editable-call spec :commit text)
+        (opencode--editable-call spec :editing nil)))))
+
+(defun opencode-editable-setup ()
+  "Let the user edit the texts packages mark editable in this buffer's results.
+See `opencode-editable'."
+  (add-hook 'after-change-functions #'opencode--editable-changed nil t)
+  (add-hook 'post-command-hook #'opencode--editable-left nil t)
+  (add-hook 'kill-buffer-hook #'opencode--editable-kill nil t))
 
 ;;;; Tables
 
@@ -1646,12 +1958,15 @@ points following output."
             (goto-char start)
             (while (< (point) stop)
               (if (and (looking-at-p "[ \t]*|")
+                       ;; Text the user edits shows as written.
+                       (not (get-text-property (point) 'opencode-editable))
                        (save-excursion
                          (forward-line 1)
                          (and (< (point) stop) (looking-at-p "[ \t]*|?[ \t]*:?-+[ \t]*[|:]"))))
                   (let ((table-start (point))
                         (next (make-marker)))
-                    (while (and (< (point) stop) (looking-at-p "[ \t]*|"))
+                    (while (and (< (point) stop) (looking-at-p "[ \t]*|")
+                                (not (get-text-property (point) 'opencode-editable)))
                       (forward-line 1))
                     (set-marker next (min (point) stop))
                     (set-marker-insertion-type next t)

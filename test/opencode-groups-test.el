@@ -693,6 +693,176 @@ With LATEST, it has no third turn: the second is the latest."
         (should (overlay-get (opencode-block "call_g01l") 'opencode-expanded))
         (should (string-search "Back" (opencode-test-visible-text)))))))
 
+;;;; Texts the user edits in a result
+
+(defvar opencode-test-edited-text "Hello there\n| not | a table |\n|---|---|"
+  "The text the tool lists.set shows for the user to edit, in the tests.")
+
+(defvar opencode-test-edits nil
+  "What the edited text's functions were called with, newest first.")
+
+(defvar-keymap opencode-test-edit-keymap
+  :doc "The keymap the edited text of the tests gives."
+  "C-c C-c" #'ignore)
+
+(defun opencode-test-edited-result (_data)
+  "Return a result holding `opencode-test-edited-text', for the user to edit."
+  (concat "**Draft #1**\n\n"
+          (opencode-editable opencode-test-edited-text
+                             :id 'draft-1
+                             :commit (lambda (text) (push (list :commit text) opencode-test-edits))
+                             :editing (lambda (on) (push (list :editing on) opencode-test-edits))
+                             :keymap opencode-test-edit-keymap)
+          "\nC-c C-c sends it."))
+
+(defmacro opencode-test-with-edited-result (&rest body)
+  "Run BODY in the buffer of a session whose latest call of lists.set shows a text to edit."
+  (declare (indent 0) (debug t))
+  `(let ((opencode-tool-result-functions '(("lists_set" . opencode-test-edited-result)))
+         (opencode-test-edited-text opencode-test-edited-text)
+         (opencode-test-edits nil)
+         (opencode-editable-commit-delay 3600))
+     (opencode-test-with-transcript
+         (list (opencode-test-prompt "msg_e01u" "Question 1")
+               (opencode-test-step "msg_e01a"
+                                   (opencode-test-group-tool "call_e01l" "lists_set" "completed" '((text . "x")))
+                                   '((type . "text") (text . "Answer 1.")))
+               (opencode-test-idle "msg_e01i"))
+       (with-current-buffer (opencode-test-open (opencode-test-session))
+         ,@body))))
+
+(defun opencode-test-edited ()
+  "Return the overlay of the text the user edits in this buffer."
+  (or (opencode-editable-find 'draft-1) (ert-fail "No text to edit")))
+
+(ert-deftest opencode-test-editable-text-in-a-result ()
+  "A result may hold text the user edits in place; the rest of the transcript stays read-only."
+  (opencode-test-with-edited-result
+    (let* ((overlay (opencode-test-edited))
+           (start (overlay-start overlay)))
+      (should (equal (opencode-editable-text overlay) opencode-test-edited-text))
+      ;; Shown as written: its lines starting with a bar are no table.
+      (should (string-search "| not | a table |" (opencode-test-visible-text)))
+      ;; Typed in its middle, at its start and at its end.
+      (goto-char (+ start 5))
+      (insert ",")
+      (goto-char start)
+      (insert "Oh. ")
+      (goto-char (overlay-end overlay))
+      (insert "\nBye")
+      (should (equal (opencode-editable-text overlay)
+                     "Oh. Hello, there\n| not | a table |\n|---|---|\nBye"))
+      ;; Typed text is the text's: shown as written, kept editable.
+      (should (eq (get-text-property (1- (overlay-end overlay)) 'opencode-fontify) 'verbatim))
+      (should-not (get-text-property (1- (overlay-end overlay)) 'opencode-transcript))
+      ;; The newline after it stays, and the text before it is read-only.
+      (should-error (delete-region (overlay-end overlay) (1+ (overlay-end overlay))) :type 'text-read-only)
+      (should-error (progn (goto-char (1- start)) (insert "x")) :type 'text-read-only)
+      (should (equal (char-after (overlay-end overlay)) ?\n))
+      ;; Its keys: the package's, then RET making a new line.
+      (should (eq (lookup-key (overlay-get overlay 'keymap) (kbd "C-c C-c")) #'ignore))
+      (should (eq (lookup-key (overlay-get overlay 'keymap) (kbd "RET")) #'newline))
+      ;; Typing in it is no edit of the transcript that does nothing.
+      (goto-char (1+ start))
+      (let ((this-command #'self-insert-command))
+        (opencode--quiet-transcript-edit)
+        (should (eq this-command #'self-insert-command)))
+      (goto-char (1- start))
+      (let ((this-command #'self-insert-command))
+        (opencode--quiet-transcript-edit)
+        (should (eq this-command #'ignore)))
+      ;; Its edits are undone as the input's are.
+      (goto-char (overlay-end overlay))
+      (undo-boundary)
+      (insert "!")
+      (undo-boundary)
+      (let ((last-command nil))
+        (undo))
+      (should (equal (opencode-editable-text overlay)
+                     "Oh. Hello, there\n| not | a table |\n|---|---|\nBye")))))
+
+(ert-deftest opencode-test-editable-text-kept ()
+  "The user's edits go to the package as point leaves the text, and stay while the block is drawn again."
+  (opencode-test-with-edited-result
+    (let ((overlay (opencode-test-edited)))
+      (goto-char (overlay-end overlay))
+      (insert " now")
+      ;; Editing told once, nothing kept yet.
+      (should (equal opencode-test-edits '((:editing t))))
+      (insert "!")
+      (should (equal opencode-test-edits '((:editing t))))
+      (should (opencode-editable-dirty-p overlay))
+      ;; Drawn again with the package's text: the user's stays, and point in it.
+      (setq opencode-test-edited-text "The agent's version")
+      (let ((offset (- (point) (overlay-start overlay))))
+        (opencode-refresh-tool-blocks "lists_set")
+        (setq overlay (opencode-test-edited))
+        (should (string-suffix-p "now!" (opencode-editable-text overlay)))
+        (should (opencode-editable-dirty-p overlay))
+        (should (= (- (point) (overlay-start overlay)) offset)))
+      ;; Point leaving it keeps the edits.
+      (goto-char (point-min))
+      (run-hooks 'post-command-hook)
+      (should (equal (car opencode-test-edits) '(:editing nil)))
+      (should (equal (car (cadr opencode-test-edits)) :commit))
+      (should (string-suffix-p "now!" (cadr (cadr opencode-test-edits))))
+      (should-not (opencode-editable-dirty-p overlay))
+      ;; Kept, the package's text shows as it is drawn again.
+      (opencode-refresh-tool-blocks "lists_set")
+      (should (equal (opencode-editable-text (opencode-test-edited)) "The agent's version")))))
+
+(ert-deftest opencode-test-editable-text-of-a-program-call ()
+  "A program's call may show text the user edits, kept as its program's block is drawn again."
+  (let ((opencode-tool-result-functions '(("lists_set" . opencode-test-edited-result)))
+        (opencode-test-edited-text "Draft of a program")
+        (opencode-test-edits nil)
+        (opencode-editable-commit-delay 3600))
+    (opencode-test-with-transcript (opencode-test-result-transcript t)
+      (with-current-buffer (opencode-test-open (opencode-test-session))
+        (let ((overlay (opencode-test-edited)))
+          (goto-char (overlay-end overlay))
+          (insert " edited")
+          (setq opencode-test-edited-text "Drawn anew")
+          (opencode-refresh-tool-blocks "lists_set")
+          (should (equal (opencode-editable-text (opencode-test-edited)) "Draft of a program edited"))
+          (should (= (point) (overlay-end (opencode-test-edited))))
+          (opencode-editable-commit)
+          (should (equal (cadr opencode-test-edits) '(:commit "Draft of a program edited")))
+          (opencode-refresh-tool-blocks "lists_set")
+          (should (equal (opencode-editable-text (opencode-test-edited)) "Drawn anew")))))))
+
+(ert-deftest opencode-test-editable-text-kept-as-it-goes ()
+  "The user's edits go to the package before their block closes, after a while idle, and as the buffer is killed."
+  (opencode-test-with-edited-result
+    (let ((block (opencode-block "call_e01l")))
+      (goto-char (overlay-end (opencode-test-edited)))
+      (insert " A")
+      (opencode-collapse-block block)
+      (should (equal (cadr opencode-test-edits) (list :commit (concat opencode-test-edited-text " A"))))
+      (opencode-expand-block block)
+      (setq opencode-test-edits nil)
+      ;; Idle.
+      (goto-char (overlay-end (opencode-test-edited)))
+      (insert " B")
+      (should (timerp opencode--editable-timer))
+      (opencode--editable-idle (current-buffer))
+      (should (equal (cadr opencode-test-edits) (list :commit (concat opencode-test-edited-text " B"))))
+      (setq opencode-test-edits nil)
+      ;; Its text no longer drawn: the edits go at once.
+      (goto-char (overlay-end (opencode-test-edited)))
+      (insert " C")
+      (let ((opencode-tool-result-functions '(("lists_set" . (lambda (_data) "Sent.")))))
+        (opencode-refresh-tool-blocks "lists_set"))
+      (should (equal (cadr opencode-test-edits) (list :commit (concat opencode-test-edited-text " B C"))))
+      (should-not (opencode-editable-find 'draft-1))
+      (opencode-refresh-tool-blocks "lists_set")
+      (setq opencode-test-edits nil)
+      ;; Killed.
+      (goto-char (overlay-end (opencode-test-edited)))
+      (insert " D")
+      (kill-buffer (current-buffer))
+      (should (equal (cadr opencode-test-edits) (list :commit (concat opencode-test-edited-text " D")))))))
+
 (defun opencode-test-count (needle text)
   "Return how many times NEEDLE occurs in TEXT."
   (let ((count 0)

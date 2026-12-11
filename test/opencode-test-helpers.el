@@ -371,22 +371,37 @@ They are real timer objects, which `timerp' recognizes, never scheduled."
 (defun opencode-test-unprotected (buffer)
   "Return the first position of BUFFER's transcript the user could change, or nil.
 The transcript, before the process mark, must read as `read-only',
-front-sticky and rear-nonsticky, so that nothing is inserted within it."
+front-sticky and rear-nonsticky, so that nothing is inserted within it.
+The texts the user edits in results are left out, and the newline
+after each is not front-sticky (see `opencode-editable')."
   (with-current-buffer buffer
     (when-let* ((process (get-buffer-process buffer)))
       (save-restriction
         (widen)
-        (let ((pmark (marker-position (process-mark process)))
-              (found nil))
-          (unless (= pmark (point-min))
-            (setq found (text-property-any (point-min) pmark 'opencode-transcript nil))
-            (dolist (stickiness '(front-sticky rear-nonsticky))
+        (let* ((pmark (marker-position (process-mark process)))
+               (editables (opencode--editables-in (point-min) (point-max)))
+               (found nil))
+          (cl-flet ((edited-p (pos &optional guard)
+                      (seq-some (lambda (overlay)
+                                  (or (and (<= (overlay-start overlay) pos) (< pos (overlay-end overlay)))
+                                      (and guard (= pos (overlay-end overlay)))))
+                                editables)))
+            (unless (= pmark (point-min))
               (let ((pos (point-min)))
                 (while (and (not found) (< pos pmark))
-                  (let ((value (get-text-property pos stickiness)))
-                    (unless (or (eq value t) (memq 'read-only value))
-                      (setq found pos)))
-                  (setq pos (next-single-property-change pos stickiness nil pmark))))))
+                  (let ((next (next-single-property-change pos 'opencode-transcript nil pmark)))
+                    (unless (get-text-property pos 'opencode-transcript)
+                      (setq found (seq-find (lambda (at) (not (edited-p at))) (number-sequence pos (1- next)))))
+                    (setq pos next))))
+              (dolist (stickiness '(front-sticky rear-nonsticky))
+                (let ((pos (point-min)))
+                  (while (and (not found) (< pos pmark))
+                    (let ((value (get-text-property pos stickiness))
+                          (next (next-single-property-change pos stickiness nil pmark)))
+                      (unless (or (eq value t) (memq 'read-only value))
+                        (setq found (seq-find (lambda (at) (not (edited-p at (eq stickiness 'front-sticky))))
+                                              (number-sequence pos (1- next)))))
+                      (setq pos next)))))))
           found)))))
 
 (defun opencode-test-check-read-only (messages-start)
