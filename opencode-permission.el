@@ -795,11 +795,29 @@ somewhere to wait."
   (let ((data (alist-get 'data event)))
     (opencode-with-session-buffer (alist-get 'sessionID data)
       (when-let* ((permission (opencode--permission-find (alist-get 'requestID data))))
-        (opencode--permission-forget
-         permission
-         (pcase (alist-get 'reply data)
-           ("reject" " [rejected]") ("always" " [accepted always]") (_ " [accepted]"))
-         (if (equal (alist-get 'reply data) "reject") 'error 'success))))))
+        (pcase-let ((`(,label . ,face) (opencode--permission-replied-label data)))
+          (opencode--permission-forget permission label face))))))
+
+(defun opencode--permission-replied-label (data)
+  "Return (LABEL . FACE) telling the reply of DATA, a permission.replied event's.
+Its `cause' says what gave the reply: the user's own answer, a reply
+to another request, a plugin, or nothing, the service rejecting a
+request nobody answered.  A service before the cause gives none, the
+user's answer."
+  (let ((reply (alist-get 'reply data)))
+    (pcase (alist-get 'cause data)
+      ("closed" '(" [cancelled: OpenCode stopped]" . shadow))
+      ("deleted" '(" [cancelled: session deleted]" . shadow))
+      ("moved" '(" [cancelled: session moved]" . shadow))
+      ("batch" '(" [rejected with another request]" . error))
+      ("saved" '(" [accepted by an always reply]" . success))
+      ("plugin" (pcase reply
+                  ("reject" '(" [rejected by a plugin]" . error))
+                  (_ '(" [accepted by a plugin]" . success))))
+      (_ (pcase reply
+           ("reject" '(" [rejected]" . error))
+           ("always" '(" [accepted always]" . success))
+           (_ '(" [accepted]" . success)))))))
 
 (defun opencode-permission-sync (&optional _info callback)
   "Reconcile this buffer's permission queue with the server's pending requests.

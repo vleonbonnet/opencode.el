@@ -335,6 +335,31 @@
          (opencode-permission-reply permission 'reject "Not that one.")
          (should (equal heard (list (list (plist-get permission :id) 'reject "Not that one." buffer)))))))))
 
+(ert-deftest opencode-test-permission-replied-cause ()
+  "A request's line tells who answered it: the user, another reply, a plugin, or nobody."
+  (opencode-test-with-server
+    (let* ((session (opencode-test-scenario "text"))
+           (buffer (opencode-test-open-empty session)))
+      (opencode-test-turn session "started")
+      (opencode-test-answer session "msg_cause_asking" "About to clean up.")
+      (pcase-dolist (`(,file ,reply ,cause ,label)
+                     '(("a.txt" "reject" nil "[rejected]")
+                       ("b.txt" "reject" "user" "[rejected]")
+                       ("c.txt" "reject" "closed" "[cancelled: OpenCode stopped]")
+                       ("d.txt" "reject" "deleted" "[cancelled: session deleted]")
+                       ("e.txt" "reject" "batch" "[rejected with another request]")
+                       ("f.txt" "always" "saved" "[accepted by an always reply]")
+                       ("g.txt" "once" "plugin" "[accepted by a plugin]")))
+        (let ((id (concat "per_" file)))
+          (opencode-test-dispatch
+           `(((type . "permission.asked")
+              (data (id . ,id) (sessionID . ,session) (action . "shell") (resources ,(concat "rm " file))
+                    (source (type . "tool") (messageID . "msg_cause_asking") (id . ,(concat "call_" file)))))))
+          (opencode-test-dispatch
+           `(((type . "permission.replied")
+              (data (sessionID . ,session) (requestID . ,id) (reply . ,reply) ,@(and cause `((cause . ,cause))))))))
+        (should (string-search (format "? Run rm %s %s" file label) (opencode-test-text buffer)))))))
+
 (ert-deftest opencode-test-permission-reply-request ()
   "Answering sends the decision to the session's reply route."
   (opencode-test-with-server
