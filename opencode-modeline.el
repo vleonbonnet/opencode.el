@@ -467,10 +467,13 @@ catalogs it left stale (see `opencode-catalog-ensure')."
   "Count of `opencode-mode-line-flush' calls, which outdate every fitted mode line.")
 
 (defun opencode-mode-line-flush ()
-  "Forget the measured widths of mode-line text, after fonts changed."
+  "Forget the measured widths of mode-line text, after fonts changed.
+Every service's mode lines are updated, whatever buffer is current."
   (clrhash opencode--mode-line-width-cache)
   (cl-incf opencode--mode-line-flushes)
-  (opencode--update-mode-lines))
+  (dolist (service (opencode-services))
+    (opencode-with-service service
+      (opencode--update-mode-lines))))
 
 (defun opencode-mode-line-escape (string)
   "Return STRING with each % doubled, keeping its text properties."

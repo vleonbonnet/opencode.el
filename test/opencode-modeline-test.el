@@ -355,6 +355,25 @@ It is redrawn on every streamed chunk, in every window showing the session."
                   (fits 1)
                   (fits 0))))))))))
 
+(ert-deftest opencode-test-mode-line-flush-every-service ()
+  "A flush updates the mode lines of every service, whatever buffer is current.
+Fonts change for all of them, and a flush runs from a timer or a hook,
+in whichever buffer is current then."
+  (let ((remote (opencode-svc--make :name "elsewhere" :remote t))
+        (opencode--services (make-hash-table :test #'equal))
+        (updated nil))
+    (puthash "elsewhere" remote opencode--services)
+    (unwind-protect
+        (cl-letf (((symbol-function 'opencode--update-mode-lines)
+                   (lambda (&optional _directory) (push (opencode-current-service) updated))))
+          (dolist (own (list nil remote))
+            (setq updated nil)
+            (with-temp-buffer
+              (setq opencode--buffer-service own)
+              (opencode-mode-line-flush))
+            (should (equal (sort (mapcar #'opencode-svc-name updated) #'string<) '("elsewhere" "local")))))
+      (opencode--service-reset remote))))
+
 (ert-deftest opencode-test-mode-line-format-follows-default ()
   "The adapted format follows the default one, even when changed in place."
   (let ((mode-line-modes '("%[(" (:propertize ("" mode-name)) ("" mode-line-process) " ok" ")%]"))
