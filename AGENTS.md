@@ -14,7 +14,7 @@ Emacs client for the OpenCode 2 server (`/api/*`, a background service shared wi
 You may evaluate code in the user's running Emacs through Anvil, to inspect state or to try a change; follow `~/.emacs.d/AGENTS.md` (no buffers displayed, no prompts).
 
 - This Mac installs opencode.el from this checkout. After merging to main: `(val/elpaca/update-packages 'opencode :rebuild t)` with `emacs-eval-async`.
-- Core, the Windows host, installs it from GitHub: once main is pushed, `myssh core "/ucrt64/bin/emacsclient -f ~/.emacs.d/server/server --eval \"(val/elpaca/update-packages 'opencode)\""`.
+- Core, the Windows host, installs it from GitHub: once main is pushed, `ssh core "/ucrt64/bin/emacsclient -f ~/.emacs.d/server/server --eval \"(val/elpaca/update-packages 'opencode)\""`.
 - Both run in the background. The outcome, or the failure: `(list (car (gethash (val/elpaca/package-key 'opencode) val/elpaca/stories)) (val/maintenance/failure 'update (val/elpaca/package-key 'opencode)))`.
 
 ## Boundaries
