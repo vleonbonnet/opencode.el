@@ -1377,10 +1377,14 @@ Their earlier deltas were missed, so they are shown whole once they end.")
 (defvar-local opencode--newest-message nil
   "ID of the newest server message rendered here, or nil.")
 
+(defvar-local opencode--previous-message nil
+  "ID of the server message rendered here before `opencode--newest-message', or nil.")
+
 (defvar-local opencode--synced nil
   "Where this buffer is in sync with the service, or nil when unknown.
 A plist: :id, the newest message such that it and every one before it
-are rendered and finished; :kind, `opencode--last-block-kind' after it;
+are rendered and finished; :before, the message rendered before that
+one, or nil; :kind, `opencode--last-block-kind' after it;
 :errors, `opencode--turn-errors' then; :response, a marker at
 `opencode-last-response-start' then.  `opencode-synced-end' marks
 where what follows that message is rendered.")
@@ -1440,11 +1444,19 @@ Each is (EVENT . FUNCTION), FUNCTION applying EVENT in this buffer.")
       (when (markerp response) (set-marker response nil))
       (setq opencode--synced
             (list :id opencode--newest-message
+                  :before opencode--previous-message
                   :kind opencode--last-block-kind
                   :errors (copy-sequence opencode--turn-errors)
                   :response (and (markerp opencode-last-response-start)
                                  (marker-buffer opencode-last-response-start)
                                  (copy-marker opencode-last-response-start)))))))
+
+(defun opencode--note-before (id before)
+  "Note that message BEFORE comes before message ID, where this buffer is in sync."
+  (when (equal id (plist-get opencode--synced :id))
+    (setq opencode--synced (plist-put opencode--synced :before before)))
+  (when (equal id opencode--newest-message)
+    (setq opencode--previous-message before)))
 
 (defun opencode--note-message-start (id started)
   "Note that assistant message ID is rendered from its step started at STARTED."
@@ -1461,7 +1473,9 @@ Each is (EVENT . FUNCTION), FUNCTION applying EVENT in this buffer.")
   "Note that message ID is rendered, OPEN while it may still change."
   (when id
     (puthash id (if open 'open 'final) (opencode--message-table))
-    (setq opencode--newest-message id)
+    (unless (equal id opencode--newest-message)
+      (setq opencode--previous-message opencode--newest-message
+            opencode--newest-message id))
     (if open
         (cl-pushnew id opencode--open-messages :test #'equal)
       (setq opencode--open-messages (delete id opencode--open-messages)))
@@ -1496,6 +1510,7 @@ Each is (EVENT . FUNCTION), FUNCTION applying EVENT in this buffer.")
         opencode--open-shells nil
         opencode--open-compaction nil
         opencode--newest-message nil
+        opencode--previous-message nil
         opencode--synced nil))
 
 (defun opencode--part-awaited-p (key)
@@ -2708,10 +2723,10 @@ compaction the transcript fetched meanwhile shows finished already."
 ;;;; Reconnection
 
 ;; Every open buffer catches up once the stream reopens: it withholds
-;; its events, fetches its session and its newest messages, a page at a
-;; time from the newest, until the one it is in sync with, and writes
-;; those after it again (see `opencode--synced').  A buffer that missed
-;; nothing writes nothing.  One whose message is gone, as after a
+;; its events, fetches its session and the messages after the one it is
+;; in sync with, and writes those again (see `opencode--synced').  A
+;; buffer that missed nothing is sent that one alone, most often the
+;; few bytes ending a turn, and writes nothing.  One whose message is gone, as after a
 ;; revert, renders its transcript whole.  Shown buffers go first, a
 ;; few at a time, each written a slice at a time (see
 ;; `opencode-replay-slice'), so that no buffer holds Emacs long.
@@ -2725,7 +2740,12 @@ and writes it, the buffers shown in a window first."
 
 (defconst opencode--resync-pages '(5 25 100 200)
   "Sizes of the pages of newest messages fetched to find where a buffer is in sync.
-Most buffers missed nothing or a turn, which the small first page finds.")
+Only when asking for what follows it did not tell (see
+`opencode--fetch-newer').")
+
+(defconst opencode--resync-limit 200
+  "Messages asked for at once after the one a buffer is in sync with.
+The most the service takes.")
 
 (opencode-defvar-service opencode--resync-epoch 0
   "Count of the reconnections that had open buffers catch up.
@@ -2741,17 +2761,53 @@ A catch-up begun before the latest one is abandoned.")
   "(EPOCH . DATA): the running sessions as asked once for reconnection EPOCH.
 DATA is the `/api/session/active' data, or `:unknown' when that failed.")
 
-(defun opencode--fetch-newer (id anchor callback else)
+(defun opencode--cursor-after (message)
+  "Return the cursor of the messages after MESSAGE, an ID, oldest first.
+As the service writes those it returns: it gives none for a message
+that came as an event."
+  (base64url-encode-string
+   (json-serialize `((id . ,message) (order . "asc") (direction . "next"))) t))
+
+(defun opencode--fetch-newer (id anchor before callback else)
   "Call CALLBACK with the messages of session ID after message ANCHOR, oldest first.
 CALLBACK receives `:missing' instead when ANCHOR is nil or the session
-no longer has it.  Pages are fetched from the newest one, growing as
-`opencode--resync-pages' says, until one holds ANCHOR.  When the first
-page lacks it, the service is asked whether it still has it at all,
-rather than paging back through a transcript a revert cut.  ELSE
-receives the `opencode-error' of a failed request."
+no longer has it.  The messages after BEFORE, the one before ANCHOR, are
+asked for: ANCHOR comes first, which tells that the session still has
+it, then only what is new.
+
+When it does not come, as after a revert, when the service refuses the
+cursor, or when BEFORE is nil, pages are fetched from the newest
+message, growing as `opencode--resync-pages' says, until one holds
+ANCHOR.  When the first page lacks it, the service is asked whether it
+still has it at all, rather than paging back through a transcript a
+revert cut.  CALLBACK then receives as well the ID of the message before
+ANCHOR, to ask after next time, when the page holds it.  ELSE receives
+the `opencode-error' of a failed request."
   (if (null anchor)
       (funcall callback :missing)
-    (cl-labels ((page (cursor sizes newer checked)
+    (cl-labels ((after (cursor found newer)
+                  (opencode-request
+                   'get (format "/api/session/%s/message" id)
+                   :query `((limit . ,opencode--resync-limit) (cursor . ,cursor))
+                   :then (lambda (response)
+                           (let* ((data (opencode-request-data response))
+                                  (next (alist-get 'next (alist-get 'cursor response)))
+                                  (tail (if found
+                                            data
+                                          (seq-drop-while
+                                           (lambda (message) (not (equal (alist-get 'id message) anchor)))
+                                           data)))
+                                  (newer (nconc newer (if found tail (cdr tail))))
+                                  (found (or found (and tail t))))
+                             (cond
+                              ((not found) (page nil opencode--resync-pages nil nil))
+                              ((and next (length= data opencode--resync-limit)) (after next t newer))
+                              (t (funcall callback newer)))))
+                   :else (lambda (error)
+                           (if (eql (opencode-error-status error) 400)
+                               (page nil opencode--resync-pages nil nil)
+                             (funcall else error)))))
+                (page (cursor sizes newer checked)
                   (opencode-request
                    'get (format "/api/session/%s/message" id)
                    ;; A cursor carries the order of the first page.
@@ -2764,10 +2820,12 @@ receives the `opencode-error' of a failed request."
                                   (tail (seq-take-while
                                          (lambda (message) (not (equal (alist-get 'id message) anchor)))
                                          data))
-                                  (newer (nconc newer tail))
+                                  (newer (nconc newer (copy-sequence tail)))
                                   (sizes (or (cdr sizes) sizes)))
                              (cond
-                              ((< (length tail) (length data)) (funcall callback (nreverse newer)))
+                              ((< (length tail) (length data))
+                               (funcall callback (nreverse newer)
+                                        (alist-get 'id (nth (1+ (length tail)) data))))
                               ((not (and data next)) (funcall callback :missing))
                               (checked (page next sizes newer t))
                               (t (check next sizes newer)))))))
@@ -2779,7 +2837,9 @@ receives the `opencode-error' of a failed request."
                            (if (eql (opencode-error-status error) 404)
                                (funcall callback :missing)
                              (funcall else error))))))
-      (page nil opencode--resync-pages nil nil))))
+      (if before
+          (after (opencode--cursor-after before) nil nil)
+        (page nil opencode--resync-pages nil nil)))))
 
 (defun opencode--resync-turn (epoch callback)
   "Call CALLBACK with non-nil when this buffer's session runs a turn.
@@ -2836,6 +2896,7 @@ service's, from the state the transcript had at that point."
           opencode--open-compaction nil
           opencode--current-assistant nil
           opencode--newest-message (plist-get opencode--synced :id)
+          opencode--previous-message (plist-get opencode--synced :before)
           opencode--last-block-kind (plist-get opencode--synced :kind)
           opencode--turn-errors (copy-sequence (plist-get opencode--synced :errors))
           opencode-last-response-start (and (markerp response) (marker-buffer response)
@@ -2851,7 +2912,8 @@ begun before another reconnection gives up, without calling THEN."
         (id opencode-session-id)
         (epoch (opencode-sv opencode--resync-epoch))
         (location-generation opencode--location-generation)
-        (anchor (plist-get opencode--synced :id)))
+        (anchor (plist-get opencode--synced :id))
+        (before (plist-get opencode--synced :before)))
     (opencode--hold)
     (cl-labels ((current-p ()
                   (and (buffer-live-p buffer) (= epoch (opencode-sv opencode--resync-epoch))))
@@ -2891,10 +2953,11 @@ begun before another reconnection gives up, without calling THEN."
               (lambda ()
                 (when (current-p)
                   (opencode--fetch-newer
-                   id anchor
-                   (lambda (newer)
+                   id anchor before
+                   (lambda (newer &optional before)
                      (when (current-p)
                        (with-current-buffer buffer
+                         (when before (opencode--note-before anchor before))
                          (if (eq newer :missing)
                              (opencode--render-again #'finish)
                            (opencode--resync-turn
