@@ -41,9 +41,34 @@ line.  A buffer of an earlier version gets them as this one loads."
       (should bidi-display-reordering)
       (kill-local-variable 'bidi-paragraph-direction)
       (kill-local-variable 'bidi-inhibit-bpa)
+      (setq opencode--look-version nil)
       (load "opencode-session" nil t)
       (should (eq bidi-paragraph-direction 'left-to-right))
       (should (eq bidi-inhibit-bpa t)))))
+
+(ert-deftest opencode-test-look-upgraded-once ()
+  "A session buffer is brought to a new look once, and again only after a failure."
+  (opencode-test-with-server
+    (with-current-buffer (opencode-test-open (opencode-test-scenario "shell"))
+      (let ((upgraded 0) (fail nil))
+        (cl-letf (((symbol-function 'opencode-blocks-upgrade)
+                   (lambda () (cl-incf upgraded) (when fail (error "No"))))
+                  (opencode-look-version opencode-look-version))
+          ;; Drawn by this version.
+          (opencode--upgrade-session-buffers)
+          (should (= upgraded 0))
+          (setq opencode-look-version (1+ opencode-look-version)
+                fail t)
+          (opencode--upgrade-session-buffers)
+          (should (= upgraded 1))
+          (setq fail nil)
+          (opencode--upgrade-session-buffers)
+          (opencode--upgrade-session-buffers)
+          (should (= upgraded 2))
+          ;; One drawn before looks were numbered.
+          (setq opencode--look-version nil)
+          (opencode--upgrade-session-buffers)
+          (should (= upgraded 3)))))))
 
 (ert-deftest opencode-test-replay-slices-for-buffer-service ()
   "A transcript's slices render for its buffer's service, whatever their timers run within.
