@@ -322,13 +322,6 @@ until it is rendered again.  The input is left as it is."
               (opencode-buttonize pos next t))
             (setq pos next)))))))
 
-;; Loaded over an earlier version, this one links the prompts of the
-;; session buffers that version rendered.
-(dolist (buffer (buffer-list))
-  (when (provided-mode-derived-p (buffer-local-value 'major-mode buffer) 'opencode-session-mode)
-    (with-current-buffer buffer
-      (opencode-link-sent-prompts))))
-
 ;;;; Opening links
 
 (defun opencode--prompt-positions ()

@@ -455,8 +455,9 @@ The input typed meanwhile is left as it is, and buffers of other modes too."
             (should-not (opencode-test-press buffer "M-n"))
             (should (> (point) (opencode-test-find "https://mongodb.slack.com")))
             (setq modified (buffer-modified-p)
-                  undo buffer-undo-list))
-          (load "opencode-links" nil t)
+                  undo buffer-undo-list
+                  opencode--look-version nil))
+          (load "opencode-session" nil t)
           (with-current-buffer other
             (should-not (next-button (point-min))))))
       (with-current-buffer buffer
@@ -467,8 +468,8 @@ The input typed meanwhile is left as it is, and buffers of other modes too."
         (should (eq (buffer-modified-p) modified))
         (should (eq buffer-undo-list undo))
         (delete-region (opencode-pmark) (point-max))
-        ;; Its prompts were not read-only either, until loading the
-        ;; session module, which does as this.
+        ;; Its prompts are not read-only either: the buffer has this
+        ;; version's protection, so loading protected nothing anew.
         (opencode-protect-transcript))
       (opencode-test-check-prompt-links buffer))))
 

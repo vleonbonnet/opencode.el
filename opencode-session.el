@@ -935,7 +935,8 @@ interrupt the turn or are refused (`opencode-comint-unsupported'), and
   (opencode-render-setup)
   (opencode-blocks-setup)
   (setq opencode--own-inputs (make-hash-table :test #'equal)
-        opencode--text-blocks (make-hash-table :test #'equal))
+        opencode--text-blocks (make-hash-table :test #'equal)
+        opencode--look-version opencode-look-version)
   (add-hook 'kill-buffer-hook #'opencode--session-cleanup nil t)
   (add-hook 'comint-input-filter-functions #'opencode--note-input-sent nil t)
   (opencode-inbox-setup)
@@ -5143,18 +5144,31 @@ keep their own."
               (remove-list-of-text-properties pos next '(mouse-face help-echo)))
             (setq pos next)))))))
 
+(defun opencode--upgrade-session-buffer ()
+  "Bring this session buffer to this version's look, unless it has it.
+Its transcript is gone through whole and its blocks are drawn again,
+seconds for a hundred long ones: once per look, not at every load."
+  (unless (eql opencode--look-version opencode-look-version)
+    (opencode-link-sent-prompts)
+    (opencode--unhighlight-sent-prompts)
+    (opencode-session-display-setup)
+    (opencode-blocks-upgrade)
+    (opencode-read-only-upgrade)
+    (opencode-prompt-upgrade)
+    (opencode-recap-setup)
+    (setq opencode--look-version opencode-look-version)))
+
+(defun opencode--upgrade-session-buffers ()
+  "Bring every session buffer to this version's look, those lacking it."
+  (dolist (buffer (buffer-list))
+    (when (provided-mode-derived-p (buffer-local-value 'major-mode buffer) 'opencode-session-mode)
+      (with-current-buffer buffer
+        (with-demoted-errors "OpenCode: cannot update the look of a session buffer: %S"
+          (opencode--upgrade-session-buffer))))))
+
 ;; Loaded over an earlier version, this one gives the session buffers
 ;; that version rendered its look.
-(dolist (buffer (buffer-list))
-  (when (provided-mode-derived-p (buffer-local-value 'major-mode buffer) 'opencode-session-mode)
-    (with-current-buffer buffer
-      (with-demoted-errors "OpenCode: cannot update the look of a session buffer: %S"
-        (opencode--unhighlight-sent-prompts)
-        (opencode-session-display-setup)
-        (opencode-blocks-upgrade)
-        (opencode-read-only-upgrade)
-        (opencode-prompt-upgrade)
-        (opencode-recap-setup)))))
+(opencode--upgrade-session-buffers)
 
 (provide 'opencode-session)
 ;;; opencode-session.el ends here

@@ -278,6 +278,15 @@ They run in the session buffer, after it is registered or unregistered.")
        (with-current-buffer ,buffer
          ,@body))))
 
+(defconst opencode-look-version 1
+  "Number of the look this version gives session buffers.
+A change that session buffers open already must be brought to raises it
+and takes a step in `opencode--upgrade-session-buffer'.")
+
+(defvar-local opencode--look-version nil
+  "The `opencode-look-version' this session buffer was drawn with or brought to.
+Nil in a buffer drawn before versions were numbered.")
+
 ;;;; Key hints
 
 (defcustom opencode-command-keys-function nil
