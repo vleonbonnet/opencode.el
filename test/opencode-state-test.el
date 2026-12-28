@@ -110,23 +110,42 @@ request with a cursor does not send again."
                     `((previous . ,(cursor (car data) 'previous))
                       (next . ,(cursor (car (last data)) 'next)))))))))
 
+(defun opencode-test-state-cursor (place order direction)
+  "Return the cursor from the message at PLACE, in ORDER, toward DIRECTION.
+PLACE counts all of its session's messages, newest first."
+  (prin1-to-string (list :place place :order order :direction direction)))
+
 (defun opencode-test-state--messages (request)
-  "Answer the message page REQUEST asks for, as the service pages them."
+  "Answer the message page REQUEST asks for, as the service pages them.
+A cursor holds the place of a message among all of its session's,
+newest first, the order of the first page and a direction, but no type."
   (let* ((query (plist-get request :query))
          (type (alist-get 'type query))
-         (cursor (alist-get 'cursor query))
          (limit (alist-get 'limit query))
          (limit (if (stringp limit) (string-to-number limit) limit))
-         (messages (seq-filter (lambda (message) (or (null type) (equal (alist-get 'type message) type)))
-                               (alist-get (plist-get request :match)
-                                          (plist-get opencode-test-state-server :messages)
-                                          nil nil #'equal)))
-         (messages (if (equal (alist-get 'order query) "asc") (reverse messages) messages))
-         (start (if cursor (string-to-number cursor) 0))
-         (end (min (length messages) (+ start limit))))
+         (cursor (and (alist-get 'cursor query) (car (read-from-string (alist-get 'cursor query)))))
+         (anchor (plist-get cursor :place))
+         (order (or (plist-get cursor :order) (alist-get 'order query) "desc"))
+         (back (eq (plist-get cursor :direction) 'previous))
+         ;; Whether the rows are read from the newest to the oldest.
+         (older (if back (equal order "asc") (equal order "desc")))
+         (rows (seq-map-indexed (lambda (message place) (cons place message))
+                                (alist-get (plist-get request :match)
+                                           (plist-get opencode-test-state-server :messages)
+                                           nil nil #'equal)))
+         (rows (seq-filter (pcase-lambda (`(,place . ,message))
+                             (and (or (null type) (equal (alist-get 'type message) type))
+                                  (or (null anchor) (if older (> place anchor) (< place anchor)))))
+                           (if older rows (reverse rows))))
+         (rows (seq-take rows limit))
+         (rows (if back (reverse rows) rows)))
     (should-not (opencode-test-cursor-with-order-p request))
-    `((data . ,(seq-subseq messages (min start end) end))
-      (cursor (next . ,(and (< end (length messages)) (number-to-string end)))))))
+    (cl-flet ((cursor (row direction)
+                (opencode-test-state-cursor (car row) order direction)))
+      `((data . ,(mapcar #'cdr rows))
+        (cursor ,@(when rows
+                    `((previous . ,(cursor (car rows) 'previous))
+                      (next . ,(cursor (car (last rows)) 'next)))))))))
 
 (defun opencode-test-state-routes ()
   "Return the routes serving `opencode-test-state-server'."
@@ -365,8 +384,8 @@ The message of a failure is fetched only while the failure is unseen."
         (should-not (member "/api/session/ses_e/message" (opencode-test-state-requests)))
         (should (equal (plist-get (opencode-state-get "ses_f") :error) "Rate limited"))))))
 
-(ert-deftest opencode-test-state-bootstrap-pages-turn-start ()
-  "A running turn's start is found past the first page of its transcript."
+(ert-deftest opencode-test-state-turn-start-asks-little ()
+  "A running turn's start and retry are found without the messages between."
   (opencode-test-with-state-server
       (list :sessions (list (opencode-test-state-info "ses_long" :updated 1 :idle 1 :outcome "succeeded"))
             :active '("ses_long")
@@ -375,14 +394,46 @@ The message of a failure is fetched only while the failure is unseen."
                                      `((type . "assistant") (time (created . ,(opencode-test-state-ms offset)))))
                                    (number-sequence 200 100 -1))
                          ((type . "user") (time (created . ,(opencode-test-state-ms 90))))
+                         ((type . "model-switched") (time (created . ,(opencode-test-state-ms 80))))
+                         ((type . "agent-switched") (time (created . ,(opencode-test-state-ms 70))))
                          ((type . "idle") (time (created . ,(opencode-test-state-ms 1)))))))
     (opencode-test-state-connect)
     (should (equal (plist-get (opencode-state-get "ses_long") :started) (opencode-test-state-time 90)))
     (should-not (plist-get (opencode-state-get "ses_long") :retry))
     (should (eq (opencode-state-status "ses_long") 'working))
-    (should (= (seq-count (lambda (path) (equal path "/api/session/ses_long/message"))
-                          (opencode-test-state-requests))
-               3))))
+    ;; The marker, the newest step, and one message at a time to the prompt.
+    (let ((queries (seq-keep (lambda (request)
+                               (when (equal (plist-get request :path) "/api/session/ses_long/message")
+                                 (plist-get request :query)))
+                             opencode-test-requests)))
+      (should (length= queries 5))
+      (should (seq-every-p (lambda (query) (equal (alist-get 'limit query) 1)) queries)))))
+
+(ert-deftest opencode-test-state-turn-start-first-turn ()
+  "A session's first turn starts with its first message; an earlier turn's retry is not told."
+  (opencode-test-with-state-server
+      (list :sessions (list (opencode-test-state-info "ses_first" :updated 1)
+                            (opencode-test-state-info "ses_next" :updated 2)
+                            (opencode-test-state-info "ses_begun" :updated 3))
+            :active '("ses_first" "ses_next" "ses_begun")
+            :messages `(("ses_first"
+                         ((type . "assistant") (time (created . ,(opencode-test-state-ms 30))))
+                         ((type . "user") (time (created . ,(opencode-test-state-ms 20))))
+                         ((type . "agent-switched") (time (created . ,(opencode-test-state-ms 10)))))
+                        ("ses_next"
+                         ((type . "user") (time (created . ,(opencode-test-state-ms 60))))
+                         ((type . "idle") (time (created . ,(opencode-test-state-ms 50))))
+                         ((type . "assistant") (time (created . ,(opencode-test-state-ms 40)))
+                          (retry (attempt . 3) (at . ,(opencode-test-state-ms 45))
+                                 (error (type . "provider.overloaded") (message . "Overloaded")))))
+                        ("ses_begun"
+                         ((type . "idle") (time (created . ,(opencode-test-state-ms 50)))))))
+    (opencode-test-state-connect)
+    (should (equal (plist-get (opencode-state-get "ses_first") :started) (opencode-test-state-time 20)))
+    (should (equal (plist-get (opencode-state-get "ses_next") :started) (opencode-test-state-time 60)))
+    (should-not (plist-get (opencode-state-get "ses_next") :retry))
+    (should-not (plist-get (opencode-state-get "ses_begun") :started))
+    (should (plist-get (opencode-state-get "ses_begun") :running))))
 
 (ert-deftest opencode-test-state-adopts-earlier-connection ()
   "A registry loaded after the stream connected bootstraps on `opencode-state-ensure'."
@@ -1523,7 +1574,8 @@ at once."
       ;; Then the newest compaction, which none of them had.
       (should (equal (opencode-test-state-message-queries)
                      `(("ses_a" (limit . 1) (type . "assistant") (order . "desc"))
-                       ("ses_a" (limit . 1) (type . "assistant") (cursor . "1"))
+                       ("ses_a" (limit . 1) (type . "assistant")
+                        (cursor . ,(opencode-test-state-cursor 0 "desc" 'next)))
                        ("ses_a" (limit . 1) (type . "compaction") (order . "desc"))
                        ("ses_b" (limit . 1) (type . "assistant") (order . "desc"))
                        ("ses_b" (limit . 1) (type . "compaction") (order . "desc"))
@@ -1861,8 +1913,9 @@ conversation it replaced, as the service records it."
                        ("ses_e" 3500 t) ("ses_f" 700 nil))))
       (should (equal (seq-keep (lambda (query) (and (member (car query) '("ses_d" "ses_f")) query))
                                (opencode-test-state-message-queries "compaction"))
-                     '(("ses_d" (limit . 1) (type . "compaction") (order . "desc"))
-                       ("ses_d" (limit . 1) (type . "compaction") (cursor . "1"))
+                     `(("ses_d" (limit . 1) (type . "compaction") (order . "desc"))
+                       ("ses_d" (limit . 1) (type . "compaction")
+                        (cursor . ,(opencode-test-state-cursor 0 "desc" 'next)))
                        ("ses_f" (limit . 1) (type . "compaction") (order . "desc"))))))))
 
 (ert-deftest opencode-test-state-context-compaction-supersedes-fetch ()

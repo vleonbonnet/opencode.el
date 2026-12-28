@@ -679,41 +679,53 @@ The start is not recorded anywhere; it is taken as the first message
 after the transcript's last idle marker, other than an agent, model or
 location switch, which happen between turns too.  The retry is that
 of the newest assistant message, which the service clears once the
-step restarts.  Both are nil when unknown."
+step restarts.  Both are nil when unknown.  Only these messages are
+asked for, one by one: those between, with the output of the turn's
+tools, may weigh megabytes."
   (let ((id (plist-get entry :id))
+        (pending 2)
         (started nil)
-        (retry nil)
-        (assistant-seen nil))
-    (cl-labels ((page (cursor)
+        (assistant nil))
+    (cl-labels ((created (message)
+                  (opencode-time-seconds (alist-get 'created (alist-get 'time message))))
+                (done ()
+                  (when (zerop (cl-decf pending))
+                    (funcall then started
+                             ;; An earlier turn's step tells nothing of this one.
+                             (when-let* ((started)
+                                         (data (alist-get 'retry assistant))
+                                         (time (created assistant))
+                                         ((>= time started)))
+                               (list :attempt (alist-get 'attempt data)
+                                     :at (opencode-time-seconds (alist-get 'at data))
+                                     :message (opencode-state--error-message (alist-get 'error data)))))))
+                (ask (query found)
+                  ;; Calls FOUND with the message QUERY finds, or nil, and its page's cursors.
                   (opencode-request
                    'get (format "/api/session/%s/message" id)
                    :directory (plist-get entry :directory) :buffer nil
-                   :query (if cursor `((limit . 50) (cursor . ,cursor)) '((limit . 50) (order . "desc")))
-                   :else (lambda (_) (funcall then started retry))
+                   :query (cons '(limit . 1) query)
+                   :else (lambda (_) (done))
                    :then (lambda (response)
-                           (let ((messages (opencode-request-data response))
-                                 (done nil))
-                             (while (and messages (not done))
-                               (let* ((message (pop messages))
-                                      (type (alist-get 'type message)))
-                                 (cond
-                                  ((equal type "idle") (setq done t))
-                                  ((member type '("agent-switched" "model-switched" "location-switched")))
-                                  (t (setq started (or (opencode-time-seconds
-                                                        (alist-get 'created (alist-get 'time message)))
-                                                       started))))
-                                 (when (and (equal type "assistant") (not assistant-seen))
-                                   (setq assistant-seen t
-                                         retry (when-let* ((data (alist-get 'retry message)))
-                                                 (list :attempt (alist-get 'attempt data)
-                                                       :at (opencode-time-seconds (alist-get 'at data))
-                                                       :message (opencode-state--error-message
-                                                                 (alist-get 'error data))))))))
-                             (let ((next (alist-get 'next (alist-get 'cursor response))))
-                               (if (or done (null next) (null (opencode-request-data response)))
-                                   (funcall then started retry)
-                                 (page next))))))))
-      (page nil))))
+                           (funcall found (car (opencode-request-data response)) (alist-get 'cursor response)))))
+                (first-from (query way)
+                  ;; WAY, `previous' or `next', is the cursor leading to newer messages.
+                  (ask query (lambda (message cursors)
+                               (if-let* (((member (alist-get 'type message)
+                                                  '("agent-switched" "model-switched" "location-switched")))
+                                         (cursor (alist-get way cursors)))
+                                   (first-from `((cursor . ,cursor)) way)
+                                 (setq started (and message (created message)))
+                                 (done))))))
+      (ask '((order . "desc") (type . "idle"))
+           (lambda (marker cursors)
+             (if marker
+                 (first-from `((cursor . ,(alist-get 'previous cursors))) 'previous)
+               (first-from '((order . "asc")) 'next))))
+      (ask '((order . "desc") (type . "assistant"))
+           (lambda (message _cursors)
+             (setq assistant message)
+             (done))))))
 
 (defun opencode-state--fetch-error (entry then)
   "Call THEN with the message of failed ENTRY's last failure, or nil."
