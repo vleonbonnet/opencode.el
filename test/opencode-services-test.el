@@ -470,6 +470,24 @@ Return the two buffers, local first."
         (opencode-test-wait-for (lambda () again))
         (opencode-test-wait-for (lambda () (opencode-with-service service (opencode-events-connected-p))))))))
 
+(ert-deftest opencode-test-unused-per-service ()
+  "A buffer closes as its own service tells its session's use."
+  (opencode-test-with-remote (service fake)
+    (pcase-let ((`(,local ,remote) (opencode-test-open-local-and-remote service fake))
+                (opencode-close-unused-after 30)
+                (opencode--unused-timer nil))
+      (opencode-test-both-streams service)
+      (opencode-test-wait-for (lambda () (and (opencode--unused-days local) (opencode--unused-days remote))) 15)
+      ;; The session of the same ID here runs a turn: the other's buffer closes.
+      (plist-put (opencode-state-get "ses_both") :running t)
+      (unwind-protect
+          (opencode--close-unused-buffers)
+        (cancel-timer opencode--unused-timer))
+      (should (buffer-live-p local))
+      (should-not (buffer-live-p remote))
+      (should-not (opencode-with-service service (opencode-events-connected-p)))
+      (should (opencode-events-connected-p)))))
+
 (ert-deftest opencode-test-stream-callbacks-find-their-service ()
   "A stream's filter and end find their service without a binding, as one opened before services."
   (opencode-test-with-remote (service fake)
