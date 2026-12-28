@@ -271,8 +271,11 @@ Those that no window shows stay open, hidden."
                      (not (alist-get 'type (plist-get arguments :query))))
                 (let ((query (plist-get arguments :query)))
                   (bench-count (cond ((equal (alist-get 'order query) "asc") 'transcripts-whole)
-                                     ((alist-get 'cursor query) 'transcript-pages-more)
-                                     (t 'transcript-pages-newest))))))))
+                                     ((not (alist-get 'cursor query)) 'transcript-pages-newest)
+                                     ;; A page back from the newest carries their order.
+                                     ((string-search "\"desc\"" (base64-decode-string (alist-get 'cursor query) t))
+                                      'transcript-pages-more)
+                                     (t 'transcripts-after))))))))
 
 (advice-add 'opencode-report-error :before
             (lambda (text)

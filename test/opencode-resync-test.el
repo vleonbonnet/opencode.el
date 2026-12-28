@@ -53,18 +53,38 @@
                 (plist-get request :query)))
             (reverse opencode-test-requests)))
 
+(defun opencode-test-after (id)
+  "Return the query asking for the messages after message ID, oldest first."
+  `((limit . 200) (cursor . ,(opencode--cursor-after id))))
+
+(defmacro opencode-test-carrying (carried &rest body)
+  "Run BODY with CARRIED, a variable, holding the IDs of the messages pages carry.
+They are those of every page of a transcript answered, oldest page first."
+  (declare (indent 1) (debug (symbolp body)))
+  `(let ((,carried nil)
+         (page (symbol-function 'opencode-test-message-page)))
+     (cl-letf (((symbol-function 'opencode-test-message-page)
+                (lambda (messages request)
+                  (let ((answer (funcall page messages request)))
+                    (setq ,carried (append ,carried (mapcar (lambda (message) (alist-get 'id message))
+                                                            (alist-get 'data answer))))
+                    answer))))
+       ,@body)))
+
 (ert-deftest opencode-test-resync-up-to-date-writes-nothing ()
-  "A buffer that missed nothing writes nothing: one page of the newest messages tells."
+  "A buffer that missed nothing writes nothing: it is sent the message it is in sync with alone."
   (opencode-test-with-transcript (append (opencode-test-turn-messages 1) (opencode-test-turn-messages 2))
     (let ((buffer (opencode-test-open (opencode-test-session))))
       (with-current-buffer buffer
         (let ((text (opencode-test-text buffer))
               (tick (buffer-chars-modified-tick)))
           (setq opencode-test-requests nil)
-          (opencode-test-reconnect)
+          (opencode-test-carrying carried
+            (opencode-test-reconnect)
+            (should (equal carried '("msg_t02i"))))
           (should (= tick (buffer-chars-modified-tick)))
           (should (equal (opencode-test-text buffer) text))
-          (should (equal (opencode-test-message-requests) '(((limit . 5) (order . "desc")))))
+          (should (equal (opencode-test-message-requests) (list (opencode-test-after "msg_t02a"))))
           (should (eq opencode-session-status 'idle))
           (should (opencode-prompt-shown-p))
           (should-not opencode--holding))))))
@@ -89,11 +109,70 @@
           (should (opencode-prompt-shown-p))))
       (should (equal (opencode-test-text buffer) (opencode-test-fresh-text id))))))
 
-(ert-deftest opencode-test-resync-pages-back-to-sync ()
-  "Missing many turns, a buffer fetches growing pages back to where it is in sync."
+(ert-deftest opencode-test-resync-many-missed ()
+  "Missing many turns, a buffer is sent each message once, a page at a time."
   (opencode-test-with-transcript (opencode-test-turn-messages 1)
     (let* ((id (opencode-test-session))
            (buffer (opencode-test-open id)))
+      (setq opencode-test-transcript
+            (append opencode-test-transcript
+                    (mapcan #'opencode-test-turn-messages (number-sequence 2 90)))
+            opencode-test-requests nil)
+      (opencode-test-carrying carried
+        (opencode-test-reconnect)
+        (should (equal carried (mapcar (lambda (message) (alist-get 'id message)) (nthcdr 2 opencode-test-transcript)))))
+      (should (length= (opencode-test-message-requests) 2))
+      (should (equal (opencode-test-text buffer) (opencode-test-fresh-text id))))))
+
+(ert-deftest opencode-test-resync-after-live-turn ()
+  "A turn followed live is not sent again: the buffer asks after what came as events too."
+  (opencode-test-with-transcript (opencode-test-turn-messages 1)
+    (let* ((id (opencode-test-session))
+           (buffer (opencode-test-open id))
+           (turn (opencode-test-turn-messages 2)))
+      (with-current-buffer buffer
+        (dolist (message turn) (opencode--note-message (alist-get 'id message)))
+        (should (equal (plist-get opencode--synced :before) "msg_t02a")))
+      (setq opencode-test-transcript (append opencode-test-transcript turn))
+      (opencode-test-carrying carried
+        (opencode-test-reconnect)
+        (should (equal carried '("msg_t02i")))))))
+
+(ert-deftest opencode-test-resync-learns-what-to-ask-after ()
+  "A buffer not knowing what to ask after, or refused, fetches a page, then asks better."
+  (opencode-test-with-transcript (append (opencode-test-turn-messages 1) (opencode-test-turn-messages 2))
+    (let ((buffer (opencode-test-open (opencode-test-session)))
+          (newest '((limit . 5) (order . "desc"))))
+      (with-current-buffer buffer
+        ;; As a buffer opened before this was known.
+        (setq opencode--synced (plist-put opencode--synced :before nil)
+              opencode--previous-message nil
+              opencode-test-requests nil)
+        (opencode-test-reconnect)
+        (should (equal (opencode-test-message-requests) (list newest)))
+        (setq opencode-test-requests nil)
+        (opencode-test-reconnect)
+        (should (equal (opencode-test-message-requests) (list (opencode-test-after "msg_t02a"))))
+        ;; A service reading cursors otherwise.
+        (setq opencode-test-requests nil)
+        (let ((opencode-test-routes
+               (cons (list 'get "/message\\'"
+                           (lambda (request)
+                             (if (alist-get 'cursor (plist-get request :query))
+                                 '(:error 400 "Invalid cursor")
+                               (opencode-test-message-page opencode-test-transcript request))))
+                     opencode-test-routes)))
+          (opencode-test-reconnect))
+        (should (equal (opencode-test-message-requests) (list (opencode-test-after "msg_t02a") newest)))
+        (should-not opencode--holding)))))
+
+(ert-deftest opencode-test-resync-pages-back-to-sync ()
+  "Not knowing what to ask after, a buffer fetches growing pages back to where it is in sync."
+  (opencode-test-with-transcript (opencode-test-turn-messages 1)
+    (let* ((id (opencode-test-session))
+           (buffer (opencode-test-open id)))
+      (with-current-buffer buffer
+        (setq opencode--synced (plist-put opencode--synced :before nil)))
       (setq opencode-test-transcript
             (append opencode-test-transcript
                     (apply #'append (mapcar #'opencode-test-turn-messages (number-sequence 2 20))))
@@ -274,10 +353,11 @@ when its message was created, and opens nothing again."
       (setq opencode-test-transcript (append (opencode-test-turn-messages 1) (opencode-test-turn-messages 3))
             opencode-test-requests nil)
       (opencode-test-reconnect)
-      ;; The first page lacks it, and the service says it is gone: no
-      ;; paging back through the transcript.
-      (should (equal (seq-take (opencode-test-message-requests) 2)
-                     '(((limit . 5) (order . "desc")) ((limit . 200) (order . "asc")))))
+      ;; It does not come, the first page lacks it, and the service says
+      ;; it is gone: no paging back through the transcript.
+      (should (equal (seq-take (opencode-test-message-requests) 3)
+                     `(,(opencode-test-after "msg_t02a")
+                       ((limit . 5) (order . "desc")) ((limit . 200) (order . "asc")))))
       (should (seq-some (lambda (request) (string-suffix-p "/message/msg_t02i" (plist-get request :path)))
                         opencode-test-requests))
       (should-not (string-search "Answer 2." (opencode-test-text buffer)))
