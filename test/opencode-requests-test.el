@@ -49,6 +49,62 @@
           (should-not opencode-pending-permissions)
           (should-not (plist-get (opencode-block-data overlay) :waiting)))))))
 
+;;;; Requests of a session whose directory is gone
+
+(defun opencode-test-sync-answered (sync path answer)
+  "Run SYNC in this buffer with requests to PATH answered ANSWER.
+Return the messages shown, and signal unless SYNC called its callback once."
+  (let* ((called 0)
+         (opencode-test-routes (cons (list 'get path (lambda (_) answer)) opencode-test-routes))
+         (messages (opencode-test-messages-shown
+                     (funcall sync nil (lambda () (cl-incf called))))))
+    (should (= called 1))
+    messages))
+
+(defconst opencode-test-location-gone
+  '(:error 404 "Location not found: /tmp/gone" "LocationNotFoundError")
+  "Answer of the service to a request of a session whose directory is gone.")
+
+(ert-deftest opencode-test-permission-sync-location-gone ()
+  "A session whose directory is gone has no pending permission: one shown is lost, quietly.
+Any other failure is reported and keeps it."
+  (opencode-test-with-server
+    (let* ((id (opencode-test-scenario "permission"))
+           (buffer (opencode-test-open-empty id)))
+      (opencode-test-dispatch-until (opencode-test-events id) "permission.asked")
+      (with-current-buffer buffer
+        (should (length= opencode-pending-permissions 1))
+        (should (string-prefix-p "OpenCode permission sync failed: "
+                                 (car (opencode-test-sync-answered #'opencode-permission-sync "/permission\\'"
+                                                                   '(:error 400 "Refused")))))
+        (should (length= opencode-pending-permissions 1))
+        (should-not (opencode-test-sync-answered #'opencode-permission-sync "/permission\\'"
+                                                 opencode-test-location-gone))
+        (should-not opencode-pending-permissions)
+        (should (string-search "no longer has the permission request “Run rm junk.txt”" (buffer-string)))
+        (should-not (opencode-test-sync-answered #'opencode-permission-sync "/permission\\'"
+                                                 opencode-test-location-gone))))))
+
+(ert-deftest opencode-test-form-sync-location-gone ()
+  "A session whose directory is gone has no pending form: one shown is lost, quietly.
+Any other failure is reported and keeps it."
+  (opencode-test-with-server
+    (let* ((id (opencode-test-scenario "question"))
+           (buffer (opencode-test-open-empty id)))
+      (with-current-buffer buffer
+        (opencode-form-queue (opencode-test-five-questions id))
+        (should (length= opencode-pending-forms 1))
+        (should (string-prefix-p "OpenCode question sync failed: "
+                                 (car (opencode-test-sync-answered #'opencode-form-sync "/form\\'"
+                                                                   '(:error 400 "Refused")))))
+        (should (length= opencode-pending-forms 1))
+        (should-not (opencode-test-sync-answered #'opencode-form-sync "/form\\'"
+                                                 opencode-test-location-gone))
+        (should-not opencode-pending-forms)
+        (should (string-search "no longer has the question" (buffer-string)))
+        (should-not (opencode-test-sync-answered #'opencode-form-sync "/form\\'"
+                                                 opencode-test-location-gone))))))
+
 (ert-deftest opencode-test-permission-summary-shows-action ()
   "A block waiting on a permission uses the readable action as its summary."
   (should (string-match-p "Run rm junk.txt"

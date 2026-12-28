@@ -393,35 +393,37 @@ alone."
   "Reconcile this buffer's form queue with the server's pending forms.
 Only forms queued before the request started are forgotten, so one asked
 or answered meanwhile is not misfiled; a forgotten form whose block never
-completed was lost by the server and is reported.  CALLBACK, when given,
-is called with no argument in this buffer afterwards, even when the
-request failed."
+completed was lost by the server and is reported.  A session whose
+directory is gone has none.  CALLBACK, when given, is called with no
+argument in this buffer afterwards, even when the request failed."
   (if (not opencode-session-id)
       (when callback (funcall callback))
     (let ((known (opencode-open-forms)))
-      (opencode-request
-       'get (format "/api/session/%s/form" opencode-session-id)
-       :then (lambda (response)
-               (let* ((forms (opencode-request-data response))
-                      (ids (mapcar (lambda (form) (alist-get 'id form)) forms)))
-                 (dolist (entry known)
-                   (when (and (memq entry opencode-pending-forms)
-                              (not (plist-get entry :submitted))
-                              (not (member (plist-get entry :id) ids)))
-                     (let ((overlay (opencode--form-block entry)))
-                       (opencode--form-resolved (plist-get entry :id))
-                       (unless (and overlay (member (plist-get (opencode-block-data overlay) :status)
-                                                    '("completed" "error")))
-                         (opencode-output-notice
-                          (format "The OpenCode service no longer has the question “%s”; answer it in a normal message."
-                                  (or (alist-get 'title (plist-get entry :form)) (plist-get entry :id)))
-                          'opencode-attention)))))
-                 (dolist (form forms)
-                   (opencode-form-queue form)))
-               (when callback (funcall callback)))
-       :else (lambda (error)
-               (message "OpenCode question sync failed: %s" (opencode-error-describe error))
-               (when callback (funcall callback)))))))
+      (cl-flet ((reconcile (forms)
+                  (let ((ids (mapcar (lambda (form) (alist-get 'id form)) forms)))
+                    (dolist (entry known)
+                      (when (and (memq entry opencode-pending-forms)
+                                 (not (plist-get entry :submitted))
+                                 (not (member (plist-get entry :id) ids)))
+                        (let ((overlay (opencode--form-block entry)))
+                          (opencode--form-resolved (plist-get entry :id))
+                          (unless (and overlay (member (plist-get (opencode-block-data overlay) :status)
+                                                       '("completed" "error")))
+                            (opencode-output-notice
+                             (format "The OpenCode service no longer has the question “%s”; answer it in a normal message."
+                                     (or (alist-get 'title (plist-get entry :form)) (plist-get entry :id)))
+                             'opencode-attention)))))
+                    (mapc #'opencode-form-queue forms))))
+        (opencode-request
+         'get (format "/api/session/%s/form" opencode-session-id)
+         :then (lambda (response)
+                 (reconcile (opencode-request-data response))
+                 (when callback (funcall callback)))
+         :else (lambda (error)
+                 (if (opencode-location-not-found-p error)
+                     (reconcile nil)
+                   (message "OpenCode question sync failed: %s" (opencode-error-describe error)))
+                 (when callback (funcall callback))))))))
 
 (opencode-events-register "form.created" #'opencode--form-created)
 (opencode-events-register "form.replied" #'opencode--form-settled)
