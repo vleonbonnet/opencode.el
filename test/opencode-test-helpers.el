@@ -21,6 +21,10 @@
 (require 'cl-lib)
 (require 'opencode)
 
+;; As if armed, so that no session buffer arms it: it arms itself again,
+;; and tests running the timers they hold until none is left would not end.
+(setq opencode--unused-timer (timer-create))
+
 (defvar opencode-test-directory
   (file-name-directory (or load-file-name buffer-file-name))
   "Directory of the test files.")

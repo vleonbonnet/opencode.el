@@ -32,6 +32,7 @@
 | =opencode-sessions.el=    | Session pickers, projects, worktree branches, worktrees, MCP servers, full-text search                                                                    |
 | =opencode-edits.el=       | Post-edit hooks, safe visiting and saving, indentation, Prettier, Flycheck                                                                                |
 | =opencode-desktop.el=     | Desktop saving and in-place restoring, one buffer at a time                                                                                               |
+| =opencode-unused.el=      | Closing the buffers of sessions no longer used                                                                                                            |
 | =opencode-convert.el=     | Markdown transcripts                                                                                                                                      |
 | =opencode-cache.el=       | Prompt-cache preflight guard, stale-thinking consent, refused turns                                                                                       |
 | =opencode-automations.el= | The service's automations, for whatever shows them: listing, reading, creating, pausing, resuming, running, deleting, and replacing one                   |
@@ -261,6 +262,20 @@ So the placeholders now restore through a queue, one at a time, and each deadlin
 | Begin the next restore from a timer          | yes     | the attempt that ends may end in a kill hook or in another buffer's callback; a timer also lets redisplay show each buffer filled                                                                                |
 
 =opencode-desktop-retry= called from Lisp without an argument waits in the queue, so that code retrying many placeholders does not start them all at once. =opencode-desktop-retry= called interactively, as =g= calls it, does not wait. The tests in =test/opencode-desktop-test.el= restore several buffers against the fake service, which answers one session at a time, 0.2 s each, with deadlines that each restore meets alone but that all of them together do not. Late buffers do not time out, a restore that stalls still times out and the next one then restores, =g= restores a buffer while a stalled restore holds the queue, killing placeholders does not stall the queue, and a shown placeholder goes first. Without the queue, all five of these tests fail.
+
+* Closing buffers no longer used
+
+A session buffer costs memory for as long as it is open: each stretch of its transcript carries about 20 conses of text properties, and a garbage collection goes through all of them while Emacs answers nothing. Nothing closed a buffer except the user and archiving its session. Buffers piled up: the desktop restores those of the last run, and a permission or a question opens the buffer of its session in the background, on every host that follows it. On 2026-12-28, 140 buffers held 11.8 of the 28.6 million conses of one Emacs, whose collections took 0.5 to 0.9 s. In another, up for 41 days, 124 buffers held 12.8 of 46 million, 92 of them never shown, and a collection took 2 to 3 s.
+
+So a timer closes the buffers of sessions not used for =opencode-close-unused-after= days (=opencode-unused.el=). Last use is the latest of three times: the session's update time, its last activity (=opencode-state-activity=), and the time a window last showed the buffer (=buffer-display-time=, which the desktop saves). The registry tells the first two, so a buffer is judged only while the registry follows the buffer's service. When the service is gone, the times may be old, and the session could not open again.
+
+| Considered                                      | Chosen? | Why                                                                                                                                             |
+|-------------------------------------------------+---------+-------------------------------------------------------------------------------------------------------------------------------------------------|
+| One rule for every buffer, by its last use      | yes     | it covers every way buffers open, the background and the desktop included, and one number says it                                               |
+| The age of the session alone                    | no      | an old session opened to read it again would close at the next search, as soon as the user looks elsewhere                                      |
+| Close a background buffer once it is answered   | no      | it needs a rule of its own, and leaves the buffers the desktop restores                                                                         |
+| =midnight-mode= and its =clean-buffer-list=     | no      | it knows the time a buffer was shown, not whether its session worked since, and not whether text waits at the prompt                            |
+| Close them one a second, each judged once more  | yes     | the first search after an upgrade may find a hundred, and the user may open one meanwhile                                                       |
 
 * Writing a transcript in linear time
 

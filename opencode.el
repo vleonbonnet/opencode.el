@@ -59,6 +59,7 @@
 (require 'opencode-sessions)
 (require 'opencode-edits)
 (require 'opencode-desktop)
+(require 'opencode-unused)
 (require 'opencode-convert)
 (require 'opencode-cache)
 (require 'opencode-automations)
