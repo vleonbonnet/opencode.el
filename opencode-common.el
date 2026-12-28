@@ -584,10 +584,12 @@ Relative names are tried against the project root and `default-directory'.
 The name is as `expand-file-name' spells it, so that a file has one name
 however FILE spelled it: Windows names come with either slash and either
 case of the drive letter.
-A remote service's files are its host's: none resolves here."
+A file that cannot be looked at, its file system not answering, counts
+as missing.  A remote service's files are its host's: none resolves
+here."
   (when (and (stringp file) (not (string-empty-p file)) (opencode-service-files-p))
     (seq-find (lambda (candidate)
-                (and candidate (file-regular-p candidate)))
+                (and candidate (ignore-error file-error (file-regular-p candidate))))
               (delete-dups
                (list (and (file-name-absolute-p file) (expand-file-name file))
                      (expand-file-name file (opencode-project-directory))

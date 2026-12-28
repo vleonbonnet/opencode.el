@@ -472,5 +472,28 @@ The input typed meanwhile is left as it is, and buffers of other modes too."
         (opencode-protect-transcript))
       (opencode-test-check-prompt-links buffer))))
 
+(ert-deftest opencode-test-links-unreachable-file ()
+  "A name on a file system that does not answer gets no link, and stops nothing."
+  (let* ((directory (file-name-as-directory (make-temp-file "opencode-links" t)))
+         (default-directory directory)
+         (file-name-handler-alist
+          (cons (cons (concat "\\`" (regexp-quote (expand-file-name "away/" directory)))
+                      (lambda (operation &rest arguments)
+                        (if (eq operation 'file-regular-p)
+                            (signal 'file-error (list "Not responding" (car arguments)))
+                          (let ((inhibit-file-name-handlers (list t))
+                                (file-name-handler-alist nil))
+                            (apply operation arguments)))))
+                file-name-handler-alist)))
+    (unwind-protect
+        (with-temp-buffer
+          (write-region "" nil (expand-file-name "here.el" directory) nil 'silent)
+          (should-error (file-regular-p (expand-file-name "away/there.el" directory)) :type 'file-error)
+          (insert "`away/there.el` and `here.el`")
+          (opencode--buttonize-file-references (point-min) (point-max))
+          (should-not (button-at (+ (point-min) 2)))
+          (should (button-at (- (point-max) 3))))
+      (delete-directory directory t))))
+
 (provide 'opencode-links-test)
 ;;; opencode-links-test.el ends here
