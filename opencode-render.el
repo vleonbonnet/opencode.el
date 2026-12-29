@@ -1133,6 +1133,9 @@ and text marked with `opencode-fontify-as' keeps the look it asks for."
               markdown-ts-enable-code-block-context-mode nil
               markdown-ts-enable-table-mode nil)
   (markdown-ts-mode--initialize)
+  ;; Emacs 32 has the mode hide its markup after its hooks, not here.
+  (unless (memq 'markdown-ts--markup (ensure-list buffer-invisibility-spec))
+    (add-to-invisibility-spec 'markdown-ts--markup))
   (opencode--lazy-treesit-ranges)
   (opencode--check-parsers)
   (setq-local font-lock-defaults
