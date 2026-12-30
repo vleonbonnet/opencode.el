@@ -587,22 +587,29 @@ session's directory as a string, without the file system."
                        file)
                      opencode--display-paths)))))))
 
+(defun opencode-file-candidates (file)
+  "Return the absolute names that FILE, a name in a transcript, may have.
+Relative names are tried against the project root and `default-directory'.
+The names are as `expand-file-name' spells them, so that a file has one
+name however FILE spelled it: Windows names come with either slash and
+either case of the drive letter.  A remote service's files are its
+host's: they have no name here."
+  (when (and (stringp file) (not (string-empty-p file)) (opencode-service-files-p))
+    (delete-dups
+     (if (file-name-absolute-p file)
+         (list (expand-file-name file))
+       (list (expand-file-name file (opencode-project-directory))
+             (expand-file-name file default-directory))))))
+
 (defun opencode-resolve-file-reference (file)
   "Return the absolute name of existing regular FILE, else nil.
-Relative names are tried against the project root and `default-directory'.
-The name is as `expand-file-name' spells it, so that a file has one name
-however FILE spelled it: Windows names come with either slash and either
-case of the drive letter.
-A file that cannot be looked at, its file system not answering, counts
-as missing.  A remote service's files are its host's: none resolves
-here."
-  (when (and (stringp file) (not (string-empty-p file)) (opencode-service-files-p))
-    (seq-find (lambda (candidate)
-                (and candidate (ignore-error file-error (file-regular-p candidate))))
-              (delete-dups
-               (list (and (file-name-absolute-p file) (expand-file-name file))
-                     (expand-file-name file (opencode-project-directory))
-                     (expand-file-name file default-directory))))))
+See `opencode-file-candidates' for the names tried.  A file that cannot
+be looked at, its file system not answering, counts as missing.  This
+waits for the file system, which showing text must not do: see
+`opencode-find-file-reference'."
+  (seq-find (lambda (candidate)
+              (ignore-error file-error (file-regular-p candidate)))
+            (opencode-file-candidates file)))
 
 (defun opencode-terminal-text (text)
   "Return TEXT as a terminal leaves it on screen.
