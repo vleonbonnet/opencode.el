@@ -526,6 +526,11 @@ permission menu its heading."
   (opencode-dismiss-notifications 'permission (plist-get permission :id))
   (setq opencode-pending-permissions (delq permission opencode-pending-permissions))
   (opencode--permission-clear-block permission)
+  ;; Another request of the same call still waits.
+  (when-let* ((call (alist-get 'id (plist-get permission :source)))
+              (other (seq-find (lambda (other) (equal (alist-get 'id (plist-get other :source)) call))
+                               opencode-pending-permissions)))
+    (opencode--permission-mark-block other))
   (when label (opencode--permission-label permission label face))
   (when (and (equal (plist-get opencode--active-permission :id) (plist-get permission :id))
              (eq (plist-get opencode--active-permission :buffer) (current-buffer)))
@@ -821,23 +826,31 @@ user's answer."
 
 (defun opencode-permission-sync (&optional _info callback)
   "Reconcile this buffer's permission queue with the server's pending requests.
-A request the server no longer has is reported lost; one asked while no
-stream listened is queued.  A session whose directory is gone has none.
+A request the server no longer has is reported lost, unless its call is
+a question's, which asks again (see `opencode-lost-request-fate'); one
+asked while no stream listened is queued.  A session whose directory is
+gone has none.
 CALLBACK, when given, is called with no argument in this buffer
 afterwards, even when the request failed."
   (if (not opencode-session-id)
       (when callback (funcall callback))
     (let ((known (copy-sequence opencode-pending-permissions)))
-      (cl-flet ((reconcile (requests)
+      (cl-flet ((reconcile (requests &optional gone)
                   (let ((ids (mapcar (lambda (request) (alist-get 'id request)) requests)))
                     (dolist (permission known)
                       (when (and (memq permission opencode-pending-permissions)
                                  (not (member (plist-get permission :id) ids)))
-                        (opencode--permission-forget permission " [lost]" 'error)
-                        (opencode-output-notice
-                         (format "The OpenCode service no longer has the permission request “%s”."
-                                 (plist-get permission :title))
-                         'opencode-attention)))
+                        (pcase (opencode-lost-request-fate (alist-get 'id (plist-get permission :source)) gone)
+                          ('lost
+                           (opencode--permission-forget permission " [lost]" 'error)
+                           (opencode-output-notice
+                            (format "The OpenCode service no longer has the permission request “%s”."
+                                    (plist-get permission :title))
+                            'opencode-attention))
+                          (fate
+                           (opencode--permission-forget permission " [cancelled: OpenCode stopped]" 'shadow)
+                           (when (eq fate 'suspended)
+                             (opencode-suspended-request-notice (plist-get permission :title)))))))
                     (mapc #'opencode-permission-queue requests))))
         (opencode-request
          'get (format "/api/session/%s/permission" opencode-session-id)
@@ -846,7 +859,7 @@ afterwards, even when the request failed."
                  (when callback (funcall callback)))
          :else (lambda (error)
                  (if (opencode-location-not-found-p error)
-                     (reconcile nil)
+                     (reconcile nil t)
                    (message "OpenCode permission sync failed: %s" (opencode-error-describe error)))
                  (when callback (funcall callback))))))))
 

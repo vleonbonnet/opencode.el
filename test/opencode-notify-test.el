@@ -136,7 +136,9 @@
        (with-current-buffer buffer
          (opencode-form-queue form)
          (let ((other (copy-tree form)))
-           (setf (alist-get 'id other) "frm_other")
+           ;; A question's call asks one form at a time.
+           (setf (alist-get 'id other) "frm_other"
+                 (alist-get 'id (alist-get 'tool (alist-get 'metadata other))) "call_other")
            (opencode-form-queue other))
          (opencode-form-send (car opencode-pending-forms) cancel)
          (should (= (length opencode-test-dismissed-notifications) 1))
