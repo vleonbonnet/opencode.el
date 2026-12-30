@@ -55,14 +55,21 @@
   "Return BYTES as one chunk of a chunked body."
   (format "%x\r\n%s\r\n" (length bytes) bytes))
 
+(defun opencode-test--send (connection bytes)
+  "Send BYTES on CONNECTION while it is open, and close it once its client has gone.
+An error in a process filter would end a batch Emacs."
+  (when (process-live-p connection)
+    (condition-case nil
+        (process-send-string connection bytes)
+      (error (delete-process connection)))))
+
 (defun opencode-test--write (connection bytes &optional close)
   "Write BYTES on CONNECTION, then close it when CLOSE.
 With the service's SPLIT, they go a few at a time, a timer apart."
   (let ((split (and opencode-test-service (opencode-test-service-split opencode-test-service))))
     (if (not split)
         (progn
-          (when (process-live-p connection)
-            (process-send-string connection bytes))
+          (opencode-test--send connection bytes)
           (when (and close (process-live-p connection))
             (delete-process connection)))
       (let ((queue (process-get connection 'output-queue)))
@@ -75,8 +82,7 @@ With the service's SPLIT, they go a few at a time, a timer apart."
   "Write the next SPLIT bytes queued for CONNECTION."
   (when-let* ((entry (car (process-get connection 'output-queue))))
     (let ((bytes (car entry)))
-      (when (process-live-p connection)
-        (process-send-string connection (substring bytes 0 (min split (length bytes)))))
+      (opencode-test--send connection (string-limit bytes split))
       (if (> (length bytes) split)
           (setcar entry (substring bytes split))
         (process-put connection 'output-queue (cdr (process-get connection 'output-queue)))
