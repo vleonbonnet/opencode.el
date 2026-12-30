@@ -544,6 +544,17 @@ The variable `directory' is bound to it.  Emacs looks up no file itself."
         (opencode-buttonize start (point-max) t)
         (should (length= (opencode-test-file-links) 5))))))
 
+(ert-deftest opencode-test-file-reference-drive ()
+  "A name with a drive letter is a file reference, with slashes or backslashes."
+  (pcase-dolist (`(,text ,file ,line)
+                 '(("`C:/Users/val/a.el`" "C:/Users/val/a.el" nil)
+                   ("`c:\\Users\\val\\a.el:12`" "c:\\Users\\val\\a.el" "12")
+                   ("`a.el:12-14`" "a.el" "12")))
+    (should (string-match (concat "\\`" opencode--file-reference-regexp "\\'") text))
+    (should (equal (match-string 1 text) file))
+    (should (equal (match-string 2 text) line)))
+  (should-not (string-match opencode--file-reference-regexp "`\\(foo\\)`")))
+
 (ert-deftest opencode-test-file-links-asked-again ()
   "A file written after its name was first shown gets a link where it is named next."
   (opencode-test-with-files nil

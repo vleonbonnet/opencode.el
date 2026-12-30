@@ -61,8 +61,11 @@ The first returning non-nil has handled the link at point.")
 
 (defconst opencode--file-reference-regexp
   (rx "`"
-      (group (any alnum "._~/")
-             (* (any alnum "@%_./~+-")))
+      ;; Backslashes only after a drive letter: elsewhere they quote.
+      (group (or (seq (any "a-zA-Z") ":" (any "/\\")
+                      (* (any alnum "@%_./~+\\-")))
+                 (seq (any alnum "._~/")
+                      (* (any alnum "@%_./~+-")))))
       (optional ":"
                 (group (+ digit))
                 (optional (any "-" "–") (+ digit)))
