@@ -25,6 +25,10 @@
 ;; and tests running the timers they hold until none is left would not end.
 (setq opencode--unused-timer (timer-create))
 
+;; Emacs looks up the names in backticks itself, so that their links are
+;; there at once; the tests of links ask a shell.
+(setq opencode--file-shell-program nil)
+
 (defvar opencode-test-directory
   (file-name-directory (or load-file-name buffer-file-name))
   "Directory of the test files.")

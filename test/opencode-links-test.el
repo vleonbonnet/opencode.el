@@ -172,7 +172,7 @@ does not know, still go to `browse-url'."
     (should (equal (opencode-test-links) '(("the A page") ("https://b.example and more" . "https://c.example"))))
     (let ((url (opencode-test-find "https://a.example")))
       (should-not (memq 'link (opencode-fontify-kinds url)))
-      (should-not (get-text-property url 'opencode-bare-url)))
+      (should-not (get-text-property url 'opencode-guessed-link)))
     (should (equal (button-get (button-at (opencode-test-find "the A page")) 'org-link-target)
                    "https://a.example"))))
 
@@ -473,28 +473,193 @@ The input typed meanwhile is left as it is, and buffers of other modes too."
         (opencode-protect-transcript))
       (opencode-test-check-prompt-links buffer))))
 
-(ert-deftest opencode-test-links-unreachable-file ()
-  "A name on a file system that does not answer gets no link, and stops nothing."
-  (let* ((directory (file-name-as-directory (make-temp-file "opencode-links" t)))
-         (default-directory directory)
-         (file-name-handler-alist
-          (cons (cons (concat "\\`" (regexp-quote (expand-file-name "away/" directory)))
-                      (lambda (operation &rest arguments)
-                        (if (eq operation 'file-regular-p)
-                            (signal 'file-error (list "Not responding" (car arguments)))
-                          (let ((inhibit-file-name-handlers (list t))
-                                (file-name-handler-alist nil))
-                            (apply operation arguments)))))
-                file-name-handler-alist)))
-    (unwind-protect
-        (with-temp-buffer
-          (write-region "" nil (expand-file-name "here.el" directory) nil 'silent)
-          (should-error (file-regular-p (expand-file-name "away/there.el" directory)) :type 'file-error)
-          (insert "`away/there.el` and `here.el`")
-          (opencode--buttonize-file-references (point-min) (point-max))
-          (should-not (button-at (+ (point-min) 2)))
-          (should (button-at (- (point-max) 3))))
-      (delete-directory directory t))))
+(defun opencode-test-file-links ()
+  "Return the file links of this buffer as a list of (TEXT FILE . LINE)."
+  (let ((button (next-button (point-min) t))
+        links)
+    (while button
+      (when-let* ((location (button-get button 'button-data)))
+        (push (cons (buffer-substring-no-properties (button-start button) (button-end button)) location)
+              links))
+      (setq button (next-button (button-end button) t)))
+    (nreverse links)))
+
+(defun opencode-test-await-files ()
+  "Wait until no file reference waits for an answer."
+  (with-timeout (10 (error "No answer about files"))
+    (while (> (hash-table-count opencode--file-waiting) 0)
+      (accept-process-output nil 0.01))))
+
+(defmacro opencode-test-with-files (files &rest body)
+  "Run BODY in a temporary directory with FILES, knowing nothing about files.
+The variable `directory' is bound to it.  Emacs looks up no file itself."
+  (declare (indent 1) (debug t))
+  `(let* ((directory (file-name-as-directory (file-truename (make-temp-file "opencode-links" t))))
+          (default-directory directory)
+          (opencode--file-answers (make-hash-table :test #'equal))
+          (opencode--file-waiting (make-hash-table :test #'equal))
+          (opencode--files-queued nil)
+          (opencode--files-asked nil)
+          (opencode--file-timer nil)
+          (opencode--file-shell-program "sh")
+          (opencode--file-shell nil))
+     (unwind-protect
+         (progn
+           (dolist (file ,files)
+             (make-directory (file-name-directory (expand-file-name file directory)) t)
+             (write-region "" nil (expand-file-name file directory) nil 'silent))
+           (with-temp-buffer
+             ;; Its project, which is looked up once.
+             (opencode-project-directory)
+             (cl-letf (((symbol-function 'file-regular-p)
+                        (lambda (name) (error "Emacs looked up %s" name))))
+               ,@body)))
+       (when (process-live-p opencode--file-shell)
+         (delete-process opencode--file-shell))
+       (when opencode--file-timer
+         (cancel-timer opencode--file-timer))
+       (delete-directory directory t))))
+
+(ert-deftest opencode-test-file-links ()
+  "Names in backticks become links once a shell finds their files, with no wait."
+  (opencode-test-with-files '("here.el" "sub/a b.el" "sub/ünï.el")
+    (insert "`here.el`, `here.el:12`, `sub`, `gone.el`, `sub/ünï.el:3-5` and `" directory "here.el`.")
+    (opencode-buttonize (point-min) (point-max) t)
+    (should-not (opencode-test-file-links))
+    (opencode-test-await-files)
+    (let ((here (expand-file-name "here.el")))
+      (should (equal (opencode-test-file-links)
+                     `(("`here.el`" ,here . 1) ("`here.el:12`" ,here . 12)
+                       ("`sub/ünï.el:3-5`" ,(expand-file-name "sub/ünï.el") . 3)
+                       (,(concat "`" here "`") ,here . 1)))))
+    (should-not (text-property-any (point-min) (point-max) 'opencode-file-asked t))
+    (should (equal (get-text-property (+ 12 (point-min)) 'help-echo) "Open here.el:12 in another window"))
+    (should (memq 'link (ensure-list (get-text-property (point-min) 'face))))
+    ;; A known answer needs no shell.
+    (delete-process opencode--file-shell)
+    (cl-letf (((symbol-function 'make-process) (lambda (&rest _) (error "Asked again"))))
+      (goto-char (point-max))
+      (let ((start (point)))
+        (insert " Again `here.el` and `gone.el`.")
+        (opencode-buttonize start (point-max) t)
+        (should (length= (opencode-test-file-links) 5))))))
+
+(ert-deftest opencode-test-file-links-asked-again ()
+  "A file written after its name was first shown gets a link where it is named next."
+  (opencode-test-with-files nil
+    (insert "I write `new.el`.\n")
+    (opencode-buttonize (point-min) (point-max) t)
+    (opencode-test-await-files)
+    (should-not (opencode-test-file-links))
+    (write-region "" nil (expand-file-name "new.el") nil 'silent)
+    (let ((opencode--file-answer-ttl 0)
+          (start (point-max)))
+      (insert "Wrote `new.el`.\n")
+      (opencode-buttonize start (point-max) t)
+      (opencode-test-await-files)
+      (should (length= (opencode-test-file-links) 1)))))
+
+(ert-deftest opencode-test-file-links-many ()
+  "Many names are asked in batches, each once, the newest text first."
+  (opencode-test-with-files '("f3" "f299")
+    (dotimes (_ 2)
+      (dotimes (i 300)
+        (insert (format "`f%d` " i))))
+    (let (asked)
+      (cl-letf* ((send (symbol-function 'process-send-string))
+                 ((symbol-function 'process-send-string)
+                  (lambda (process string)
+                    (push (split-string string "\n" t) asked)
+                    (funcall send process string))))
+        (opencode-buttonize (point-min) (point-max) t)
+        (opencode-test-await-files))
+      (should (equal (mapcar #'cadr (opencode-test-file-links))
+                     (mapcar #'expand-file-name '("f3" "f299" "f3" "f299"))))
+      (should (length= (apply #'append asked) 300))
+      (should (<= (apply #'max (mapcar #'length asked)) opencode--file-batch))
+      (should (equal (car (nth 1 (reverse asked))) (expand-file-name "f299"))))))
+
+(ert-deftest opencode-test-file-links-text-gone ()
+  "An answer about text replaced or erased meanwhile changes nothing."
+  (opencode-test-with-files '("here.el")
+    (insert "`here.el` and `here.el`")
+    (opencode-buttonize (point-min) (point-max) t)
+    (delete-region 3 5)
+    (goto-char 3)
+    (insert "XX")
+    (opencode-test-await-files)
+    (should (equal (mapcar #'car (opencode-test-file-links)) '("`here.el`")))
+    (erase-buffer)
+    (clrhash opencode--file-answers)
+    (insert "`here.el`")
+    (opencode-buttonize (point-min) (point-max) t)
+    (erase-buffer)
+    (insert "Other text here")
+    (opencode-test-await-files)
+    (should-not (opencode-test-file-links))))
+
+(ert-deftest opencode-test-file-links-in-links ()
+  "A link that text spells out wins over the file its label names, whenever that is known."
+  (dolist (known '(nil t))
+    (opencode-test-with-files '("here.el")
+      (when known
+        (puthash (expand-file-name "here.el") (cons (float-time) t) opencode--file-answers))
+      (insert "[`here.el`](https://example.com/a) and [[https://example.com/b][`here.el`]]")
+      ;; As streamed: the names first, then the links around them.
+      (opencode-buttonize (point-min) (+ (point-min) 11))
+      (opencode-buttonize (point-min) (point-max) t)
+      (opencode-test-await-files)
+      (should-not (opencode-test-file-links))
+      (should (equal (button-get (button-at 3) 'url) "https://example.com/a"))
+      (should (equal (button-get (button-at (- (point-max) 4)) 'org-link)
+                     "[[https://example.com/b][`here.el`]]")))))
+
+(ert-deftest opencode-test-file-links-stuck-directory ()
+  "Names in a directory that does not answer wait, the others do not."
+  (opencode-test-with-files '("away/a.el" "away/b.el" "here.el")
+    (let ((opencode--file-timeout 0.3)
+          (opencode--file-retry 0.6)
+          (stuck (concat "while IFS= read -r f; do case $f in */away/*) [ -e open ] || sleep 60;; esac;"
+                         " if [ -f \"$f\" ]; then echo y; else echo n; fi; done"))
+          (temporary-file-directory directory))
+      (cl-letf (((symbol-value 'opencode--file-shell-script) stuck))
+        (insert "`here.el` `away/a.el` `away/b.el`")
+        (opencode-buttonize (point-min) (point-max) t)
+        (with-timeout (5 (error "The other file got no link"))
+          (while (null (opencode-test-file-links))
+            (accept-process-output nil 0.01)))
+        (should (equal (mapcar #'car (opencode-test-file-links)) '("`here.el`")))
+        (write-region "" nil "open" nil 'silent)
+        (opencode-test-await-files)
+        (should (equal (mapcar #'car (opencode-test-file-links))
+                       '("`here.el`" "`away/a.el`" "`away/b.el`")))))))
+
+(ert-deftest opencode-test-file-links-shell-ends ()
+  "The names a shell did not answer before it ended are asked again."
+  (opencode-test-with-files '("here.el")
+    (let ((opencode--file-retry 0.1))
+      (insert "`here.el`")
+      (cl-letf (((symbol-value 'opencode--file-shell-script) "exit 1"))
+        (opencode-buttonize (point-min) (point-max) t)
+        (with-timeout (5 (error "The shell did not end"))
+          (while opencode--file-shell
+            (accept-process-output nil 0.01))))
+      (opencode-test-await-files)
+      (should (length= (opencode-test-file-links) 1)))))
+
+(ert-deftest opencode-test-file-links-without-shell ()
+  "Without a shell, Emacs looks up the files itself.
+A name on a file system that does not answer gets no link, and stops nothing."
+  (opencode-test-with-files '("here.el" "away/there.el")
+    (cl-letf (((symbol-function 'executable-find) #'ignore)
+              ((symbol-function 'file-regular-p)
+               (lambda (name)
+                 (if (string-search "/away/" name)
+                     (signal 'file-error (list "Not responding" name))
+                   (file-exists-p name)))))
+      (insert "`away/there.el` and `here.el`")
+      (opencode-buttonize (point-min) (point-max) t)
+      (should (equal (mapcar #'car (opencode-test-file-links)) '("`here.el`"))))))
 
 (provide 'opencode-links-test)
 ;;; opencode-links-test.el ends here
