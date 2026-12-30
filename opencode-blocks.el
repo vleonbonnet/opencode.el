@@ -166,6 +166,17 @@ quotes the line as on any line of the transcript (see
                opencode--blocks))
     overlays))
 
+(defun opencode-question-call-running-p (id)
+  "Return non-nil when call ID of this session is the question tool's, shown running.
+The service leaves it running when it stops before the user answered,
+and runs it again once restarted: the same call then asks the same
+question, under new request IDs.  Another tool's call may have acted
+before it asked, so it fails instead."
+  (when-let* ((overlay (and id (opencode-block id)))
+              (data (opencode-block-data overlay)))
+    (and (equal (plist-get data :tool) "question")
+         (equal (plist-get data :status) "running"))))
+
 ;;;; Disclosure arrows
 
 (defun opencode-disclosure-string (expanded face)

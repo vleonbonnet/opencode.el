@@ -327,6 +327,58 @@ when its message was created, and opens nothing again."
         (should (= 1 (with-temp-buffer (insert text) (how-many "Answer 2\\." (point-min) (point-max)))))
         (should (equal text (opencode-test-fresh-text id)))))))
 
+(defun opencode-test-question-messages (status)
+  "Return a turn's prompt and the step asking a question, its call in STATUS.
+The step ended as the service stopped, whatever its call did since."
+  (list (opencode-test-prompt "msg_t02u" "Question 2")
+        (opencode-test-step
+         "msg_t02a"
+         `((type . "tool") (id . "call_ask") (name . "question")
+           (state (status . ,status)
+                  (input (questions ((question . "Which color?") (header . "Color")
+                                     (options ((label . "Red")) ((label . "Blue"))))))
+                  ,@(when (equal status "completed")
+                      '((content ((type . "text") (text . "Answered.")))
+                        (metadata (answers ("Blue"))))))))))
+
+(ert-deftest opencode-test-resync-question-held ()
+  "A message whose step ended with its question unanswered is caught up with until the call ends.
+It ends while the stream is down, live, or once a later step follows."
+  (dolist (end '(away live step))
+    (opencode-test-with-transcript (opencode-test-turn-messages 1)
+      (let* ((id (opencode-test-session))
+             (buffer (opencode-test-open id)))
+        (setq opencode-test-transcript (append (opencode-test-turn-messages 1)
+                                               (opencode-test-question-messages "running")))
+        (opencode-test-reconnect)
+        (with-current-buffer buffer
+          (should (equal opencode--open-messages '("msg_t02a")))
+          (should (equal (plist-get opencode--synced :id) "msg_t02u"))
+          (should (opencode-question-call-running-p "call_ask")))
+        ;; Again, with nothing new: written once all the same.
+        (opencode-test-reconnect)
+        (should (equal (opencode-test-text buffer) (opencode-test-fresh-text id)))
+        (unless (eq end 'step)
+          (setq opencode-test-transcript (append (opencode-test-turn-messages 1)
+                                                 (opencode-test-question-messages "completed"))))
+        (pcase end
+          ('away (opencode-test-reconnect))
+          ('live (opencode-test-dispatch
+                  (list (opencode-test-event id "session.tool.success" "evt_t02s"
+                                             '(assistantMessageID . "msg_t02a") '(id . "call_ask")
+                                             '(content ((type . "text") (text . "Answered.")))
+                                             '(metadata (answers ("Blue")))))))
+          ('step (opencode-test-dispatch
+                  (list (opencode-test-event id "session.step.started" "evt_t03b"
+                                             '(assistantMessageID . "msg_t03a") '(started . 9))))))
+        (with-current-buffer buffer
+          (should (equal opencode--open-messages (when (eq end 'step) '("msg_t03a"))))
+          (should (equal (plist-get opencode--synced :id) "msg_t02a"))
+          (should (eq (and (opencode-question-call-running-p "call_ask") t) (eq end 'step))))
+        (unless (eq end 'step)
+          (should (string-search "Blue" (opencode-test-text buffer)))
+          (should (equal (opencode-test-text buffer) (opencode-test-fresh-text id))))))))
+
 (ert-deftest opencode-test-step-started-again-reopens ()
   "A finished step started again later, as after a retry, takes its new events."
   (opencode-test-with-transcript (append (opencode-test-turn-messages 1) (opencode-test-turn-messages 2))
