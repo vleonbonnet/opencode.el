@@ -288,8 +288,10 @@
             (should-not (opencode-test-attachments other))
             (pcase-let ((`(,file ,text) (mapcar (lambda (attachment) (plist-get attachment :file))
                                                 (opencode-test-attachments session))))
-              (should (equal (alist-get 'uri file)
-                             (opencode--file-uri (expand-file-name "notes.txt" (buffer-local-value 'default-directory session)))))
+              ;; The server and Emacs spell a drive letter in a different case.
+              (should (string-equal-ignore-case
+                       (alist-get 'uri file)
+                       (opencode--file-uri (expand-file-name "notes.txt" (buffer-local-value 'default-directory session)))))
               (should (equal (alist-get 'name text) "attach-source"))
               (should (equal (alist-get 'uri text) (opencode--data-uri "buffer text"))))
             ;; Point was in the transcript, so both went to the end of the input.
@@ -299,6 +301,8 @@
 
 (ert-deftest opencode-test-attachment-names-stay-apart ()
   "A file whose name reads as a buffer is offered as a relative name."
+  ;; No file name holds a colon there.
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
   (let* ((directory (file-name-as-directory (make-temp-file "opencode-attach-" t)))
          (default-directory directory))
     (unwind-protect

@@ -362,6 +362,8 @@ Return the two buffers, local first."
         (setf (opencode-test-service-routes fake) (cons (cons "/api/fs/find" find) routes)))
       (with-current-buffer remote
         (goto-char (point-max))
+        (let ((coding-system-for-write 'utf-8-unix))
+          (write-region "README.md\n" nil (expand-file-name "README.md" opencode-test-workspace) nil 'silent))
         (opencode-add-file (expand-file-name "README.md" opencode-test-workspace))
         (let ((file (plist-get (car opencode--attachments) :file)))
           (should (equal (alist-get 'name file) "README.md"))
