@@ -530,6 +530,16 @@ answers in tens of milliseconds, which this waits for."
                         (plist-get connection :version)
                         (opencode-service-installed-version))))
 
+(defun opencode-service-count-sessions (response)
+  "Return (RUNNING . WAITING) for RESPONSE of `/api/session/active'.
+See `opencode-service-session-counts'."
+  (let* ((sessions (alist-get 'data response))
+         (waiting (seq-count (lambda (session)
+                               (equal (alist-get 'waiting (alist-get 'experimental (cdr session)))
+                                      "question"))
+                             sessions)))
+    (cons (- (length sessions) waiting) waiting)))
+
 (defun opencode-service-session-counts ()
   "Return (RUNNING . WAITING) for the local service, or nil when unreachable.
 RUNNING is the number of sessions running a turn.  WAITING is the
@@ -539,18 +549,13 @@ answer to a question, which `/api/session/active' marks with
 since the next service asks the question again."
   (when-let* ((connection (or opencode-service-connection (opencode-service-read-registration))))
     (condition-case nil
-        (let* ((response (opencode-transport-request-sync
-                          'get (concat (plist-get connection :url) "/api/session/active")
-                          :headers `(("Authorization" . ,(opencode-service-authorization connection)))
-                          :as (lambda () (json-parse-buffer :object-type 'alist :null-object nil
-                                                            :false-object nil))
-                          :connect-timeout 2 :timeout 5))
-               (sessions (alist-get 'data response))
-               (waiting (seq-count (lambda (session)
-                                     (equal (alist-get 'waiting (alist-get 'experimental (cdr session)))
-                                            "question"))
-                                   sessions)))
-          (cons (- (length sessions) waiting) waiting))
+        (opencode-service-count-sessions
+         (opencode-transport-request-sync
+          'get (concat (plist-get connection :url) "/api/session/active")
+          :headers `(("Authorization" . ,(opencode-service-authorization connection)))
+          :as (lambda () (json-parse-buffer :object-type 'alist :null-object nil
+                                            :false-object nil))
+          :connect-timeout 2 :timeout 5))
       (error nil))))
 
 (defun opencode-service-running-sessions ()

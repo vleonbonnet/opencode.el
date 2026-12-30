@@ -256,6 +256,27 @@ for, with a short :timeout."
      (failure (user-error "%s" (opencode-error-describe failure)))
      (t result))))
 
+(defun opencode-request-all (requests then)
+  "Send REQUESTS at once and call THEN with their answers, once all came.
+Each request is a list of METHOD, PATH and the keywords QUERY, BODY,
+TIMEOUT and AS of `opencode-request'; none sends the directory header.
+The answers are in the order of REQUESTS, the `opencode-error' standing
+for that of a request that failed.  THEN runs whatever buffers were
+killed meanwhile."
+  (let ((answers (make-vector (length requests) nil))
+        (left (length requests)))
+    (if (null requests)
+        (funcall then nil)
+      (seq-do-indexed
+       (lambda (request index)
+         (let ((take (lambda (answer)
+                       (aset answers index answer)
+                       (when (zerop (cl-decf left))
+                         (funcall then (append answers nil))))))
+           (apply #'opencode-request
+                  (append request (list :directory nil :buffer nil :then take :else take)))))
+       requests))))
+
 (defun opencode-wait (fetch)
   "Return what FETCH delivers, waiting for it.
 FETCH is called with two functions: one taking the result, the other

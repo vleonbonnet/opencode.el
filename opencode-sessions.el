@@ -569,7 +569,8 @@ The worktree goes under `opencode-worktree-directory'; a session opens in it."
 
 (defun opencode-toggle-mcp ()
   "Disconnect a connected MCP server of this location, or connect another.
-The change lasts until the service restarts."
+The change lasts until the service restarts.  Other directories keep the
+server, whose process they may share: `opencode-restart-mcp' restarts it."
   (interactive)
   (when-let* ((server (opencode-annotated-completion
                        "MCP server: "
@@ -584,6 +585,143 @@ The change lasts until the service restarts."
        'post (format "/api/experimental/mcp/%s/%s" (url-hexify-string name) action)
        :then (lambda (_)
                (message (if connected "Disconnected %s" "Connected %s") name))))))
+
+(defun opencode--directories-label (count)
+  "Return COUNT directories for display."
+  (format "%d %s" count (if (= count 1) "directory" "directories")))
+
+(defun opencode--mcp-request (method path directory)
+  "Return the request of METHOD on the MCP route PATH for DIRECTORY.
+DIRECTORY goes in the query, spelled as the service lists it: the
+service keys loaded directories by that string, and would load another
+one for the header's, which is normalized."
+  (list method path :query `(("location[directory]" . ,directory))))
+
+(defun opencode--mcp-loaded (then else)
+  "Call THEN with the MCP servers of every directory the service has loaded.
+They are an alist from directories to lists of servers, an
+`opencode-error' standing for those of a directory that failed.  ELSE
+receives the error of a failure to list the directories."
+  (opencode-request
+   'get "/api/debug/location" :directory nil :buffer nil :else else
+   :then (lambda (locations)
+           (let ((directories (mapcar (lambda (location) (alist-get 'directory location)) locations)))
+             (opencode-request-all
+              (mapcar (lambda (directory) (opencode--mcp-request 'get "/api/mcp" directory)) directories)
+              (lambda (answers)
+                (funcall then (cl-mapcar (lambda (directory answer)
+                                           (cons directory (if (opencode-error-p answer) answer
+                                                             (opencode-request-data answer))))
+                                         directories answers))))))))
+
+(defun opencode--mcp-enabled (loaded)
+  "Return (NAME DIRECTORY SERVER) for each server LOADED has, unless disabled.
+LOADED is as `opencode--mcp-loaded' gives it."
+  (cl-loop for (directory . servers) in loaded
+           unless (opencode-error-p servers)
+           append (cl-loop for server in servers
+                           unless (equal (map-nested-elt server '(status status)) "disabled")
+                           collect (list (alist-get 'name server) directory server))))
+
+(defun opencode--mcp-candidates (loaded)
+  "Return the servers of LOADED for `opencode-annotated-completion'.
+Each comes once, with the directories it has each status in."
+  (cl-loop for (name . uses) in (seq-group-by #'car (opencode--mcp-enabled loaded))
+           collect (list name name
+                         (mapconcat (lambda (group)
+                                      (format "%s in %s" (car group)
+                                              (opencode--directories-label (length (cdr group)))))
+                                    (seq-group-by (lambda (use) (opencode--mcp-status-label (nth 2 use)))
+                                                  uses)
+                                    ", "))))
+
+(defun opencode--mcp-restart (name then)
+  "Restart MCP server NAME in every loaded directory where it is not disabled.
+Call THEN with those directories and an alist from the directories that
+failed to what went wrong.  Directories may share the server's process,
+which ends once the last of them disconnects, so all disconnect before
+any connects."
+  (let ((path (format "/api/experimental/mcp/%s/" (url-hexify-string name)))
+        (directories nil)
+        (failures nil))
+    (cl-labels
+        ((fail (directory text)
+           (unless (assoc directory failures)
+             (push (cons directory text) failures)))
+         (send (action targets next)
+           (opencode-request-all
+            (mapcar (lambda (directory) (opencode--mcp-request 'post (concat path action) directory))
+                    targets)
+            (lambda (answers)
+              (cl-mapc (lambda (directory answer)
+                         (when (opencode-error-p answer)
+                           (fail directory (opencode-error-describe answer))))
+                       targets answers)
+              (funcall next))))
+         ;; A directory loaded meanwhile joins the process the others share
+         ;; and keeps it alive, so the list is read until it has no new one.
+         (disconnect ()
+           (opencode--mcp-loaded
+            (lambda (loaded)
+              (cl-loop for (directory . servers) in loaded
+                       when (opencode-error-p servers)
+                       do (fail directory (opencode-error-describe servers)))
+              (if-let* ((new (cl-loop for (server directory) in (opencode--mcp-enabled loaded)
+                                      when (and (equal server name) (not (member directory directories)))
+                                      collect directory)))
+                  (progn (setq directories (append directories new))
+                         (send "disconnect" new #'disconnect))
+                (connect)))
+            (lambda (error)
+              (fail "the service" (opencode-error-describe error))
+              (connect))))
+         (connect ()
+           (send "connect" directories #'check))
+         (check ()
+           (opencode-request-all
+            (mapcar (lambda (directory) (opencode--mcp-request 'get "/api/mcp" directory)) directories)
+            (lambda (answers)
+              (cl-mapc
+               (lambda (directory answer)
+                 (if (opencode-error-p answer)
+                     (fail directory (opencode-error-describe answer))
+                   (let ((server (seq-find (lambda (server) (equal (alist-get 'name server) name))
+                                           (opencode-request-data answer))))
+                     (unless (member (map-nested-elt server '(status status)) '("connected" "pending"))
+                       (fail directory (if server (opencode--mcp-status-label server) "no such server"))))))
+               directories answers)
+              (funcall then directories (nreverse failures))))))
+      (disconnect))))
+
+(defun opencode-restart-mcp ()
+  "Restart an MCP server in every directory the service has loaded.
+Directories may share one process of a server, which goes on until all
+of them disconnect.  Those where the server is disabled leave it so.
+Ask first while sessions run a turn, whose calls to the server fail."
+  (interactive)
+  (when-let* ((name (opencode-annotated-completion
+                     "Restart MCP server: "
+                     (opencode--mcp-candidates (opencode-wait #'opencode--mcp-loaded)))))
+    (let ((running (car (opencode-service-count-sessions
+                         (opencode-request-sync 'get "/api/session/active" :directory nil)))))
+      (when (and (> running 0)
+                 (not (yes-or-no-p
+                       (format "%d OpenCode session%s running a turn, whose calls to %s would fail; restart it anyway? "
+                               running (if (= running 1) " is" "s are") name))))
+        (user-error "Restart cancelled")))
+    (message "Restarting %s..." name)
+    (opencode--mcp-restart
+     name
+     (lambda (directories failures)
+       (if (null failures)
+           (message "Restarted %s in %s" name (opencode--directories-label (length directories)))
+         (opencode-report-error
+          (format "%s did not restart everywhere: %s" name
+                  (mapconcat (lambda (group)
+                               (format "%s (%s%s)" (car group) (caadr group)
+                                       (if (cddr group) (format " and %d more" (length (cddr group))) "")))
+                             (seq-group-by #'cdr failures)
+                             "; "))))))))
 
 (provide 'opencode-sessions)
 ;;; opencode-sessions.el ends here

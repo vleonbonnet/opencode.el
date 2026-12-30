@@ -618,6 +618,139 @@ sorted by its display sort function, then affixed."
         (should (equal (plist-get (car opencode-test-requests) :path)
                        "/api/experimental/mcp/anvil%20eval/connect"))))))
 
+(defvar opencode-test-mcp-status nil
+  "Alist from the directories the fake service has loaded to the status of slack there.")
+
+(defvar opencode-test-mcp-process nil
+  "Number of the process of slack the directories share.")
+
+(defvar opencode-test-mcp-hook nil
+  "Function called with the action and directory of each request on slack.")
+
+(defun opencode-test-mcp-act (request)
+  "Do what REQUEST asks of slack; its process ends with its last connection."
+  (let ((directory (alist-get "location[directory]" (plist-get request :query) nil nil #'equal))
+        (action (plist-get request :match)))
+    (or (and opencode-test-mcp-hook (funcall opencode-test-mcp-hook action directory))
+        (let ((running (rassoc "connected" opencode-test-mcp-status)))
+          (setf (alist-get directory opencode-test-mcp-status nil nil #'equal)
+                (if (equal action "connect") "connected" "disabled"))
+          (when (and (equal action "connect") (not running))
+            (cl-incf opencode-test-mcp-process))
+          nil))))
+
+(defmacro opencode-test-with-shared-mcp (status running &rest body)
+  "Run BODY with slack shared by the directories of STATUS, and RUNNING sessions.
+BODY finds what the commands said in `said', newest first."
+  (declare (indent 2) (debug t))
+  `(opencode-test-with-server
+     (let* ((opencode-test-mcp-status (copy-tree ,status))
+            (opencode-test-mcp-process 1)
+            (opencode-test-mcp-hook nil)
+            (said nil)
+            (opencode-test-routes
+             (append
+              (list (list 'get "\\`/api/debug/location\\'"
+                          (lambda (_) (mapcar (lambda (entry) `((directory . ,(car entry))))
+                                              opencode-test-mcp-status)))
+                    (list 'get "\\`/api/session/active\\'"
+                          (lambda (_) `((data . ,(mapcar (lambda (n) `(,(intern (format "ses_%d" n)) (type . "running")))
+                                                         (number-sequence 1 ,running))))))
+                    (list 'get "\\`/api/mcp\\'"
+                          (lambda (request)
+                            (let ((directory (alist-get "location[directory]" (plist-get request :query)
+                                                        nil nil #'equal)))
+                              `((data ((name . "slack")
+                                       (status (status . ,(alist-get directory opencode-test-mcp-status
+                                                                     nil nil #'equal))
+                                               (error . "gone"))))))))
+                    (list 'post "\\`/api/experimental/mcp/slack/\\(.*\\)\\'" #'opencode-test-mcp-act))
+              opencode-test-routes)))
+       (cl-letf (((symbol-function 'opencode-annotated-completion)
+                  (lambda (_prompt candidates) (push (nth 2 (car candidates)) said) (cadar candidates)))
+                 ((symbol-function 'opencode-report-error) (lambda (text) (push text said)))
+                 ((symbol-function 'message) (lambda (&rest arguments) (push (apply #'format arguments) said))))
+         ,@body))))
+
+(ert-deftest opencode-test-restart-mcp ()
+  "A server restarts in every loaded directory, all disconnected before any connects."
+  (opencode-test-with-shared-mcp '(("C:\\one" . "connected") ("/two" . "connected") ("/off" . "disabled")) 0
+    (opencode-restart-mcp)
+    (should (= opencode-test-mcp-process 2))
+    (should (equal opencode-test-mcp-status
+                   '(("C:\\one" . "connected") ("/two" . "connected") ("/off" . "disabled"))))
+    (should (equal (cl-loop for request in (reverse opencode-test-requests)
+                            when (eq (plist-get request :method) 'post)
+                            collect (cons (file-name-nondirectory (plist-get request :path))
+                                          (cdar (plist-get request :query))))
+                   '(("disconnect" . "C:\\one") ("disconnect" . "/two")
+                     ("connect" . "C:\\one") ("connect" . "/two"))))
+    (should (equal said '("Restarted slack in 2 directories" "Restarting slack..."
+                          "🟢 connected in 2 directories")))))
+
+(ert-deftest opencode-test-restart-mcp-loaded-meanwhile ()
+  "A directory loaded during the restart, which joins the old process, restarts too."
+  (opencode-test-with-shared-mcp '(("/one" . "connected") ("/two" . "connected")) 0
+    (setq opencode-test-mcp-hook
+          (lambda (&rest _)
+            (setq opencode-test-mcp-hook nil)
+            (setq opencode-test-mcp-status (append opencode-test-mcp-status '(("/late" . "connected"))))
+            nil))
+    (opencode-restart-mcp)
+    (should (= opencode-test-mcp-process 2))
+    (should (equal (car said) "Restarted slack in 3 directories"))))
+
+(ert-deftest opencode-test-restart-mcp-failures ()
+  "What kept a directory from restarting the server shows, and the others restart."
+  (opencode-test-with-shared-mcp '(("/one" . "connected") ("/two" . "connected") ("/three" . "connected")) 0
+    (setq opencode-test-mcp-hook
+          (lambda (action directory)
+            (when (and (equal action "connect") (not (equal directory "/one")))
+              (setf (alist-get directory opencode-test-mcp-status nil nil #'equal) "failed"))))
+    (opencode-restart-mcp)
+    (should (equal (car said) "slack did not restart everywhere: ❌ failed: gone (/two and 1 more)"))
+    (should (equal (alist-get "/one" opencode-test-mcp-status nil nil #'equal) "connected")))
+  (opencode-test-with-shared-mcp '(("/one" . "connected") ("/two" . "connected")) 0
+    (setq opencode-test-mcp-hook
+          (lambda (action directory)
+            (when (equal (cons action directory) '("disconnect" . "/two"))
+              '(:error 500 "stuck"))))
+    (opencode-restart-mcp)
+    (should (= opencode-test-mcp-process 1))
+    (should (string-match-p "\\`slack did not restart everywhere: .*stuck.* (/two)\\'" (car said)))
+    (should (equal (mapcar #'cdr opencode-test-mcp-status) '("connected" "connected")))))
+
+(ert-deftest opencode-test-restart-mcp-asks-while-turns-run ()
+  "The restart asks while sessions run a turn, and declining it changes nothing."
+  (opencode-test-with-shared-mcp '(("/one" . "connected")) 2
+    (let ((answer nil)
+          (question nil))
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (prompt) (setq question prompt) answer)))
+        (should-error (opencode-restart-mcp) :type 'user-error)
+        (should (string-prefix-p "2 OpenCode sessions are running a turn, whose calls to slack" question))
+        (should-not (seq-find (lambda (request) (eq (plist-get request :method) 'post)) opencode-test-requests))
+        (setq answer t)
+        (opencode-restart-mcp)
+        (should (= opencode-test-mcp-process 2))))))
+
+(ert-deftest opencode-test-request-all-keeps-order ()
+  "Answers that come in any order are given in the order of the requests, once."
+  (opencode-test-with-server
+    (let ((opencode-test-routes (list (list 'get "\\`/api/agent\\'" (lambda (_) (cons :defer (lambda () "late"))))
+                                      (list 'get "\\`/api/model\\'" (lambda (_) '(:error 500 "bad")))
+                                      (list 'get "\\`/api/mcp\\'" (lambda (_) "now"))))
+          (calls nil))
+      (with-temp-buffer
+        (opencode-request-all '((get "/api/agent") (get "/api/model") (get "/api/mcp")) (lambda (answers) (push answers calls))))
+      (should-not calls)
+      (opencode-test-release)
+      (should (length= calls 1))
+      (should (equal (list (nth 0 (car calls)) (nth 2 (car calls))) '("late" "now")))
+      (should (opencode-error-p (nth 1 (car calls))))
+      (opencode-request-all nil (lambda (answers) (push answers calls)))
+      (should (equal (car calls) nil))
+      (should (length= calls 2)))))
+
 (ert-deftest opencode-test-new-worktree ()
   "A worktree is added on a new branch and a session created in it."
   (opencode-test-with-server
