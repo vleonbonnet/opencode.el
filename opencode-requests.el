@@ -269,6 +269,40 @@ answered there."
               (opencode-respond)))))
        (t (with-current-buffer buffer (opencode--sync-requests #'answer)))))))
 
+;;;; Requests the service lost
+
+;; Requests live in the service's memory: one that stops loses them.
+;; It leaves the call of a question running, though, and asks it again
+;; under a new ID once restarted, as it goes on with the turn: some
+;; seconds later, or, after it failed to go on too many times, at the
+;; next prompt.  So a request missing from the service's list is lost
+;; for good only when no such call asked it.
+
+(defun opencode--turn-unfinished-p ()
+  "Return non-nil when this session runs a turn, or is about to go on with one.
+A turn the service stopped in goes on once it restarted; until then,
+the session is not listed as running, but its latest start is later
+than its latest end."
+  (or (eq opencode-session-status 'busy)
+      (let-alist (alist-get 'time opencode-session-info)
+        (and (numberp .busy) (> .busy (or .idle -1))))))
+
+(defun opencode-lost-request-fate (call-id &optional gone)
+  "Return what becomes of a request of tool call CALL-ID the service no longer has.
+`again' when the service is about to ask it again, `suspended' when it
+does so only once it gets a prompt, `lost' when it never does, as when
+GONE, the session's directory being deleted."
+  (cond ((or gone (not (opencode-question-call-running-p call-id))) 'lost)
+        ((opencode--turn-unfinished-p) 'again)
+        (t 'suspended)))
+
+(defun opencode-suspended-request-notice (title)
+  "Tell in the transcript that request TITLE is asked again only after a prompt."
+  (opencode-output-notice
+   (format "OpenCode stopped before you answered “%s”.  Send a message, and it asks again before reading it."
+           title)
+   'opencode-attention))
+
 ;;;; Requests in a session's tree
 
 (defun opencode--session-parent (id)

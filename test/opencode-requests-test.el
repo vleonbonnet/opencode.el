@@ -105,6 +105,260 @@ Any other failure is reported and keeps it."
         (should-not (opencode-test-sync-answered #'opencode-form-sync "/form\\'"
                                                  opencode-test-location-gone))))))
 
+;;;; Questions asked again after the service stopped
+
+(defun opencode-test-asked-again (form id)
+  "Return FORM as the restarted service asks its question again, under ID."
+  (let ((again (copy-tree form)))
+    (setf (alist-get 'id again) id)
+    again))
+
+(defun opencode-test-form-event (type form)
+  "Dispatch the event TYPE of FORM, such as \"created\"."
+  (opencode-test-dispatch
+   `(((type . ,(concat "form." type))
+      (data ,@(if (equal type "created")
+                  `((form . ,form))
+                `((id . ,(alist-get 'id form)) (sessionID . ,(alist-get 'sessionID form)))))))))
+
+(defun opencode-test-question-ended (form type)
+  "Dispatch the end TYPE, \"success\" or \"failed\", of the call asking FORM."
+  (let ((tool (alist-get 'tool (alist-get 'metadata form))))
+    (opencode-test-dispatch
+     `(((type . ,(concat "session.tool." type))
+        (data (sessionID . ,(alist-get 'sessionID form)) (assistantMessageID . ,(alist-get 'messageID tool))
+              (id . ,(alist-get 'id tool))
+              ,@(if (equal type "success")
+                    '((content ((type . "text") (text . "Answered."))) (metadata (answers ("Blue") ("Plum"))))
+                  '((error (type . "aborted") (message . "The user dismissed this question"))))))))))
+
+(defmacro opencode-test-asking (&rest body)
+  "Run BODY in a session buffer whose question waits, partly answered.
+`entry' is its queue entry, `form' its form, `again' the form asking it
+again and `overlay' its block."
+  (declare (indent 0) (debug t))
+  `(opencode-test-with-server
+     (with-current-buffer (opencode-test-open-waiting "question" "form.created")
+       (let* ((entry (car opencode-pending-forms))
+              (form (plist-get entry :form))
+              (again (opencode-test-asked-again form "frm_again"))
+              (overlay (opencode--form-block entry)))
+         (aset (plist-get entry :answers) 0 (cons (vector nil t) nil))
+         (plist-put entry :index 1)
+         (cl-flet ((waiting () (plist-get (opencode-block-data overlay) :waiting))
+                   (sync (&rest forms)
+                     (opencode-test-sync-answered #'opencode-form-sync "/form\\'" `((data ,@forms))))
+                   (told (text) (string-search text (buffer-string)))
+                   (replies (id) (opencode-test-requests-to 'post (format "/form/%s/reply" id))))
+           (ignore #'waiting #'sync #'told #'replies again overlay)
+           ,@body)))))
+
+(defun opencode-test-check-asked-again (entry overlay notifications)
+  "Check that ENTRY, alone in the queue, asks again as \"frm_again\" where it was left.
+Its block OVERLAY waits, nothing told the question lost, and the user,
+who had NOTIFICATIONS, got no other."
+  (should (equal opencode-pending-forms (list entry)))
+  (should (equal (opencode-open-forms) (list entry)))
+  (should (equal (plist-get entry :id) "frm_again"))
+  (should (equal (alist-get 'id (plist-get entry :form)) "frm_again"))
+  (should (equal (aref (plist-get entry :answers) 0) '([nil t])))
+  (should (eql (plist-get entry :index) 1))
+  (should (plist-get (opencode-block-data overlay) :waiting))
+  (should-not (string-search "no longer has the question" (buffer-string)))
+  (should-not (string-search "Question: Questions" (buffer-string)))
+  (should (equal opencode-test-notifications notifications))
+  (should-not opencode-test-dismissed-notifications))
+
+(ert-deftest opencode-test-question-asked-again-before-sync ()
+  "A question asked again before the queue is reconciled takes its entry's place, told lost by nothing."
+  (opencode-test-asking
+    (let ((notifications opencode-test-notifications))
+      (should notifications)
+      (opencode-test-form-event "created" again)
+      (should-not (sync again))
+      (opencode-test-check-asked-again entry overlay notifications)
+      ;; The late list of a request sent before changes nothing.
+      (should-not (sync again))
+      (opencode-test-check-asked-again entry overlay notifications)
+      (aset (plist-get entry :answers) 1 (cons (vector nil nil t) nil))
+      (opencode-form-send entry)
+      (should (equal (replies "frm_again") '(((answer (q0 . "Blue") (q1 . ["Plum"]))))))
+      (should-not opencode-pending-forms)
+      ;; The notification of the question first asked goes with it.
+      (should (equal opencode-test-dismissed-notifications notifications)))))
+
+(ert-deftest opencode-test-question-asked-again-during-sync ()
+  "A question asked again while the service answers, or found in its answer, keeps its entry."
+  (dolist (event '(t nil))
+    (opencode-test-asking
+      (let ((notifications opencode-test-notifications)
+            (opencode-test-deferred nil)
+            (opencode-test-routes (cons (list 'get "/form\\'" (lambda (_) (cons :defer (lambda () `((data ,again))))))
+                                        opencode-test-routes)))
+        (opencode-form-sync)
+        (when event (opencode-test-form-event "created" again))
+        (should (opencode-test-release))
+        (opencode-test-check-asked-again entry overlay notifications)))))
+
+(ert-deftest opencode-test-question-not-asked-again-yet ()
+  "A question the restarted service has not asked again yet waits unanswerable, told lost by nothing.
+So it does while the session is not listed as running, its turn left unfinished."
+  (dolist (listed '(t nil))
+    (opencode-test-asking
+      (let ((notifications opencode-test-notifications))
+        (unless listed
+          (setq opencode-session-status 'idle)
+          (setf (alist-get 'time opencode-session-info) '((created . 1) (idle . 5) (busy . 6))))
+        (should-not (sync))
+        (should-not (opencode-open-forms))
+        (should-not (opencode-pending-request-p))
+        (should-not (waiting))
+        (should-error (opencode-respond) :type 'user-error)
+        (should-not (told "asks again"))
+        ;; Another sync finds nothing either.
+        (should-not (sync))
+        (opencode-test-form-event "created" again)
+        (opencode-test-check-asked-again entry overlay notifications)))))
+
+(ert-deftest opencode-test-question-cancelled-by-stopping-service ()
+  "A stopping service cancels a question's form, not the question; a user's dismissal ends both."
+  (opencode-test-asking
+    (let ((notifications opencode-test-notifications))
+      (opencode-test-form-event "cancelled" form)
+      (should-not (opencode-open-forms))
+      (should-not (waiting))
+      (opencode-test-form-event "created" again)
+      (opencode-test-check-asked-again entry overlay notifications)
+      (opencode-test-form-event "cancelled" again)
+      (opencode-test-question-ended again "failed")
+      (should-not opencode-pending-forms)
+      (should-not (waiting))
+      (should (equal opencode-test-dismissed-notifications notifications))
+      (should-not (told "no longer has the question")))))
+
+(ert-deftest opencode-test-question-reply-lost-by-stopping-service ()
+  "A reply the service lost, or given before it asks again, goes to the question asked again, once."
+  (pcase-dolist (`(,unasked ,cancel) '((nil nil) (t nil) (nil "Go on.") (t "Go on.")))
+    (opencode-test-asking
+      (let* ((handed nil)
+             (opencode-handed-back-functions (list (lambda (kind) (push kind handed))))
+             (opencode-test-routes
+              (append (list (list t (format "/form/%s\\(/reply\\)?\\'" (alist-get 'id form))
+                                  (lambda (_) '(:error 404 "Form not found" "FormNotFoundError"))))
+                      opencode-test-routes)))
+        (when unasked (sync))
+        (should (equal (opencode-test-messages-shown (opencode-form-send entry cancel))
+                       '("OpenCode gets your reply once it asks the question again")))
+        (should (equal opencode-pending-forms (list entry)))
+        (should-not (opencode-open-forms))
+        (setq opencode-test-requests nil)
+        (opencode-test-form-event "created" again)
+        (if cancel
+            (let ((request (car opencode-test-requests)))
+              (should (eq (plist-get request :method) 'delete))
+              (should (string-suffix-p "/form/frm_again" (plist-get request :path)))
+              (should (equal (plist-get request :query) '((message . "Go on.")))))
+          (should (equal (replies "frm_again") '(((answer (q0 . "Blue")))))))
+        (should (equal handed (unless cancel '(question))))
+        (should-not opencode-pending-forms)
+        (should-not (told "no longer has the question"))))))
+
+(ert-deftest opencode-test-question-reply-in-flight-when-asked-again ()
+  "A reply still unanswered when its question is asked again is sent to it; its own failure tells nothing."
+  (opencode-test-asking
+    (let ((opencode-test-deferred nil)
+          (opencode-test-routes
+           (cons (list 'post (format "/form/%s/reply\\'" (alist-get 'id form))
+                       (lambda (_) '(:defer . (lambda () '(:error 500 "Stopped")))))
+                 opencode-test-routes)))
+      (opencode-form-send entry)
+      (opencode-test-form-event "created" again)
+      (should (equal (replies "frm_again") '(((answer (q0 . "Blue"))))))
+      (should-not (opencode-test-messages-shown (should (opencode-test-release))))
+      (should-not opencode-pending-forms))))
+
+(ert-deftest opencode-test-question-changed-when-asked-again ()
+  "A question asked again with other options starts over, a reply to the former one never sent."
+  (opencode-test-asking
+    (setf (alist-get 'options (car (alist-get 'fields again)))
+          '(((value . "Green") (label . "Green")) ((value . "Black") (label . "Black"))))
+    (sync)
+    (opencode-form-send entry)
+    (opencode-test-form-event "created" again)
+    (should-not (replies "frm_again"))
+    (should (equal (opencode-open-forms) (list entry)))
+    (should (equal (plist-get entry :answers) [nil nil]))
+    (should (eql (plist-get entry :index) 0))
+    (should (waiting))))
+
+(ert-deftest opencode-test-question-turn-not-resumed ()
+  "A question whose turn the service gave up on comes back after a prompt, which the transcript says once.
+It gave up before the buffer caught up, or after."
+  (dolist (before '(t nil))
+    (opencode-test-asking
+      (let ((notifications opencode-test-notifications))
+        (when before
+          (setq opencode-session-status 'idle)
+          (setf (alist-get 'time opencode-session-info) '((created . 1) (idle . 6) (busy . 5))))
+        (sync)
+        (unless before
+          (should-not (told "Send a message"))
+          (opencode-test-dispatch
+           `(((type . "session.execution.failed") (id . "evt_exhausted")
+              (data (sessionID . ,opencode-session-id)
+                    (error (type . "aborted") (message . "Execution was interrupted repeatedly")))))))
+        (should (= 1 (how-many "OpenCode stopped before you answered “Color, Fruits”\\.  Send a message"
+                               (point-min) (point-max))))
+        (should-not (told "no longer has the question"))
+        (setq opencode-test-notifications notifications)
+        (opencode-test-turn opencode-session-id "started")
+        (setq opencode-test-dismissed-notifications nil)
+        (opencode-test-form-event "created" again)
+        (opencode-test-check-asked-again entry overlay notifications)))))
+
+(ert-deftest opencode-test-question-answered-after-its-step-ended ()
+  "A stopping service ends the step asking a question; the answer given later still ends its call."
+  (opencode-test-asking
+    (let ((message (alist-get 'messageID (alist-get 'tool (alist-get 'metadata form)))))
+      (opencode-test-dispatch
+       `(((type . "session.step.ended") (data (sessionID . ,opencode-session-id) (assistantMessageID . ,message)))))
+      (opencode-test-form-event "created" again)
+      (should (waiting))
+      (should (member message opencode--open-messages))
+      (opencode-form-send entry)
+      (opencode-test-question-ended again "success")
+      (should (equal (plist-get (opencode-block-data overlay) :status) "completed"))
+      (should (string-search "Blue" (opencode-test-summary overlay)))
+      (should-not (member message opencode--open-messages)))))
+
+(ert-deftest opencode-test-question-permission-asked-again ()
+  "A question waiting on its own permission asks it again too; another tool's permission is lost."
+  (dolist (tool '("question" "shell"))
+    (opencode-test-with-server
+      (let* ((id (opencode-test-scenario "text"))
+             (request (lambda (permission)
+                        `((id . ,permission) (sessionID . ,id) (action . ,tool) (resources "*")
+                          (source (type . "tool") (messageID . "msg_ask") (id . "call_ask"))))))
+        (with-current-buffer (opencode-test-open-empty id)
+          (opencode-test-turn id "started")
+          (opencode-tool-start "call_ask" tool nil "running")
+          (opencode-permission-queue (funcall request "per_old"))
+          (let ((overlay (opencode-block "call_ask")))
+            ;; Asked again before the queue is reconciled, the block keeps its mark.
+            (when (equal tool "question")
+              (opencode-permission-queue (funcall request "per_new")))
+            (opencode-test-sync-answered #'opencode-permission-sync "/permission\\'"
+                                         `((data ,@(when (equal tool "question") (list (funcall request "per_new"))))))
+            (if (equal tool "question")
+                (progn
+                  (should (equal (mapcar (lambda (permission) (plist-get permission :id)) opencode-pending-permissions)
+                                 '("per_new")))
+                  (should (plist-get (opencode-block-data overlay) :waiting))
+                  (should-not (string-search "no longer has" (buffer-string))))
+              (should-not opencode-pending-permissions)
+              (should-not (plist-get (opencode-block-data overlay) :waiting))
+              (should (string-search "no longer has the permission request" (buffer-string))))))))))
+
 (ert-deftest opencode-test-permission-summary-shows-action ()
   "A block waiting on a permission uses the readable action as its summary."
   (should (string-match-p "Run rm junk.txt"
@@ -1121,6 +1375,28 @@ Opened directly, it is answered alike, and never said deferred."
       (should-not (opencode-test-requests-to 'post "/reply"))
       (should-not opencode--active-form)
       (with-current-buffer buffer (should-not opencode-pending-forms)))))
+
+(ert-deftest opencode-test-question-asked-again-while-typing ()
+  "A question asked again while its answer is typed keeps the panel, and takes the answer."
+  (dolist (early '(nil t))
+    (opencode-test-asking
+      (plist-put entry :index 0)
+      (aset (plist-get entry :answers) 0 nil)
+      (opencode-test-with-transients (current-buffer)
+        (opencode-respond)
+        (opencode-test-keys "3 l a t")
+        (with-current-buffer opencode-test-transient-buffer (sync))
+        (should-not (opencode--form-open-p entry))
+        (should (opencode-test-panel-shown-p))
+        ;; Submitted before the service asks again, or after.
+        (unless early (opencode-test-form-event "created" again))
+        (should (opencode-test-panel-shown-p))
+        (opencode-test-keys "e r C-c C-c")
+        (should-not (get-buffer opencode-question-buffer-name))
+        (when early (opencode-test-form-event "created" again)))
+      (should (equal (replies "frm_again") '(((answer (q0 . "later"))))))
+      (should-not (replies (alist-get 'id form)))
+      (should-not opencode-pending-forms))))
 
 (ert-deftest opencode-test-question-dismissed-in-panel ()
   "C-c C-k dismisses the form, its agent told so, and gives the turn back to nobody."

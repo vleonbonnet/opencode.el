@@ -1343,6 +1343,12 @@ NO-DISPLAY leaves every window alone."
 ;; reconnection then fetches only the messages after that one and
 ;; writes them again from there.
 ;;
+;; A service that stops while a question waits ends the step asking it,
+;; but leaves the question's call running, for the restarted service to
+;; ask again.  The message is held then: nothing of it changes any
+;; longer but that call, whose end finishes it.  Only the latest
+;; answer's questions are asked again, so a later step finishes it too.
+;;
 ;; Answers and events race: an event arriving while the transcript is
 ;; fetched or written may be in the answer already.  So the buffer
 ;; withholds its session's events meanwhile and applies them once the
@@ -1354,10 +1360,11 @@ NO-DISPLAY leaves every window alone."
 
 (defvar-local opencode--messages nil
   "Hash table of the IDs of the server messages rendered here.
-Each maps to `open' while the message may still change, else `final'.")
+Each maps to `open' while the message may still change, to `held' once
+its step ended with a question's call still running, else to `final'.")
 
 (defvar-local opencode--open-messages nil
-  "IDs of the rendered messages that are open, newest first.")
+  "IDs of the rendered messages that are open or held, newest first.")
 
 (defvar-local opencode--message-starts nil
   "Hash table of the IDs of the assistant messages rendered here to their steps' start.
@@ -1419,9 +1426,11 @@ Each is (EVENT . FUNCTION), FUNCTION applying EVENT in this buffer.")
   "Return non-nil when message ID is rendered here."
   (and id (gethash id (opencode--message-table))))
 
-(defun opencode--message-final-p (id)
-  "Return non-nil when message ID is rendered here and finished."
-  (and id (eq (gethash id (opencode--message-table)) 'final)))
+(defun opencode--message-ended-p (id)
+  "Return non-nil when message ID is rendered here and its step ended.
+Nothing of it changes any longer, except the call of a question it
+holds (see `opencode--finish-message')."
+  (and id (memq (gethash id (opencode--message-table)) '(final held)) t))
 
 (defun opencode--event-message-id (event)
   "Return the ID of the message EVENT appends, as the service names it, or nil."
@@ -1471,9 +1480,10 @@ Each is (EVENT . FUNCTION), FUNCTION applying EVENT in this buffer.")
        (equal (gethash id opencode--message-starts) started)))
 
 (defun opencode--note-message (id &optional open)
-  "Note that message ID is rendered, OPEN while it may still change."
+  "Note that message ID is rendered, OPEN while it may still change.
+OPEN is `held' when only the call of a question it holds may."
   (when id
-    (puthash id (if open 'open 'final) (opencode--message-table))
+    (puthash id (cond ((eq open 'held) 'held) (open 'open) (t 'final)) (opencode--message-table))
     (unless (equal id opencode--newest-message)
       (setq opencode--previous-message opencode--newest-message
             opencode--newest-message id))
@@ -1492,13 +1502,33 @@ Each is (EVENT . FUNCTION), FUNCTION applying EVENT in this buffer.")
       (dolist (key keys)
         (remhash key opencode--text-blocks)))))
 
-(defun opencode--finish-message (id)
-  "Note that open message ID is finished."
-  (when (and id (eq (gethash id (opencode--message-table)) 'open))
-    (puthash id 'final opencode--messages)
-    (setq opencode--open-messages (delete id opencode--open-messages))
-    (opencode--forget-parts id)
-    (opencode--settle)))
+(defun opencode--question-running-p (id)
+  "Return non-nil when a question's call of message ID shows as running."
+  (seq-some (lambda (overlay)
+              (let ((data (opencode-block-data overlay)))
+                (and (equal (plist-get data :message) id)
+                     (opencode-question-call-running-p (plist-get data :key)))))
+            (opencode-tool-blocks)))
+
+(defun opencode--finish-message (id &optional whole)
+  "Note that the step of open message ID ended.
+The message is finished, unless a question's call of it still runs, as
+once the service stopped while the question waited: it is held until
+that call ends.  WHOLE finishes it all the same."
+  (when (and id (memq (gethash id (opencode--message-table)) '(open held)))
+    (if (and (not whole) (opencode--question-running-p id))
+        (puthash id 'held opencode--messages)
+      (puthash id 'final opencode--messages)
+      (setq opencode--open-messages (delete id opencode--open-messages))
+      (opencode--forget-parts id)
+      (opencode--settle))))
+
+(defun opencode--finish-held-messages (id)
+  "Finish the messages held for a question, as assistant message ID follows them.
+The service asks again the questions of the latest answer only."
+  (dolist (open (copy-sequence opencode--open-messages))
+    (when (and (not (equal open id)) (eq (gethash open (opencode--message-table)) 'held))
+      (opencode--finish-message open t))))
 
 (defun opencode--forget-messages ()
   "Forget which messages are rendered, as the transcript is erased."
@@ -1525,9 +1555,19 @@ Each is (EVENT . FUNCTION), FUNCTION applying EVENT in this buffer.")
   (puthash key t opencode--awaited-parts))
 
 (defun opencode--projected-open-p (message)
-  "Return non-nil when projected MESSAGE may still change."
+  "Return non-nil when projected MESSAGE may still change.
+That is `held' when only the call of a question it holds may, its step
+ended (see `opencode--finish-message')."
   (pcase (alist-get 'type message)
-    ("assistant" (not (alist-get 'completed (alist-get 'time message))))
+    ("assistant"
+     (cond
+      ((not (alist-get 'completed (alist-get 'time message))))
+      ((seq-some (lambda (item)
+                   (and (equal (alist-get 'type item) "tool")
+                        (equal (alist-get 'name item) "question")
+                        (equal (alist-get 'status (alist-get 'state item)) "running")))
+                 (alist-get 'content message))
+       'held)))
     ((or "shell" "compaction") (equal (alist-get 'status message) "running"))))
 
 ;;;; Withholding events
@@ -2015,7 +2055,8 @@ error face unless the job completed; any other message is a notice."
       ("user"
        (opencode--render-user-message message id))
       ("assistant"
-       (opencode--render-assistant-content message open)
+       (opencode--finish-held-messages id)
+       (opencode--render-assistant-content message (eq open t))
        (opencode--note-message-start id (alist-get 'created (alist-get 'time message)))
        (when open (setq opencode--current-assistant id)))
       ("synthetic"
@@ -2164,10 +2205,12 @@ While the buffer withholds events, BODY runs once they are released."
             opencode-session-retry nil
             opencode-session-agent (or (alist-get 'agent data) opencode-session-agent)
             opencode-session-model (or (alist-get 'model data) opencode-session-model))
+      (opencode--finish-held-messages id)
       (pcase (gethash id (opencode--message-table))
         ;; The step a fetched transcript holds whole, its start withheld
         ;; meanwhile: its events change nothing.
-        ((and 'final (guard (opencode--rendered-step-p id started))))
+        ((and (or 'final 'held) (guard (opencode--rendered-step-p id started))))
+        ('held (opencode--note-message id t))
         ('final
          ;; Restarted, as after a retry: where it starts is not known,
          ;; so the next reconnection renders the transcript whole.
@@ -2184,8 +2227,8 @@ While the buffer withholds events, BODY runs once they are released."
 
 (defun opencode--live-part-p (data)
   "Return non-nil when the events of the part DATA names still change it.
-A finished message's parts are rendered whole already."
-  (not (opencode--message-final-p (alist-get 'assistantMessageID data))))
+The parts of a message whose step ended are rendered whole already."
+  (not (opencode--message-ended-p (alist-get 'assistantMessageID data))))
 
 (defun opencode--text-start (key)
   "Start text block KEY at the end of the transcript, unless it is known."
@@ -2293,14 +2336,16 @@ its end tells a progress update (see `opencode-progress-update-p')."
   "Handle the `session.tool.*' EVENT.
 An event for a call shown finished, or of a finished step, changes
 nothing: the call is shown as it ended.  Withheld, its end still runs
-the hooks of a finished call, as the call did end live."
+the hooks of a finished call, as the call did end live.  A call shown
+running ends whatever its step did: a question asked again after the
+service stopped outlives the step that asked it."
   (opencode--on-session-event event
     (let* ((id (alist-get 'id data))
            (message (alist-get 'assistantMessageID data))
            (overlay (opencode-block id))
            (done (and overlay (member (plist-get (opencode-block-data overlay) :status)
                                       '("completed" "error"))))
-           (live (not (opencode--message-final-p message))))
+           (live (not (opencode--message-ended-p message))))
       (pcase (alist-get 'type event)
         ("session.tool.input.started"
          (when (and live (not overlay))
@@ -2336,7 +2381,7 @@ the hooks of a finished call, as the call did end live."
           (done
            (when opencode--releasing
              (run-hook-with-args 'opencode-blocks-finished-functions overlay)))
-          ((not live))
+          ((not (or live overlay)))
           ((equal (alist-get 'type event) "session.tool.success")
            (let ((metadata (alist-get 'metadata data)))
              (opencode-tool-update id :status "completed"
@@ -2349,13 +2394,15 @@ the hooks of a finished call, as the call did end live."
           (t
            (opencode-tool-update id :status "error" :error (alist-get 'error data)
                                  :output (opencode-content-text (alist-get 'content data))
-                                 :metadata (alist-get 'metadata data)))))))))
+                                 :metadata (alist-get 'metadata data))))
+         (when (eq (and message (gethash message (opencode--message-table))) 'held)
+           (opencode--finish-message message)))))))
 
 (defun opencode--event-step-ended (event)
   "Handle `session.step.ended' EVENT."
   (opencode--on-session-event event
     (let ((id (alist-get 'assistantMessageID data)))
-      (unless (opencode--message-final-p id)
+      (unless (opencode--message-ended-p id)
         (opencode-align-finished-tables t)
         (opencode--note-tokens (alist-get 'tokens data))
         (run-hook-with-args 'opencode-step-ended-functions data)
@@ -2365,7 +2412,7 @@ the hooks of a finished call, as the call did end live."
   "Handle `session.step.failed' EVENT."
   (opencode--on-session-event event
     (let ((id (alist-get 'assistantMessageID data)))
-      (unless (opencode--message-final-p id)
+      (unless (opencode--message-ended-p id)
         (opencode-align-finished-tables t)
         ;; A step failing after the provider answered records that usage on
         ;; its message, which replay reads.

@@ -39,9 +39,15 @@
 ;; state of each question, so that putting one away to answer another,
 ;; or to read the transcript, loses nothing.  A reply that fails returns
 ;; the form to the queue; a 404 means the server already resolved it.
+;;
 ;; Forms live only in the server's memory: after a reconnect the queue is
 ;; reconciled with the server's list, and a form the server lost is
-;; reported in the transcript rather than dropped.
+;; reported in the transcript rather than dropped.  A question is not
+;; lost with its form: the server asks it again, for the same tool call,
+;; under a new ID (see `opencode-lost-request-fate').  Its entry waits
+;; meanwhile, and the new form takes its place in it, with what was
+;; chosen and typed, in the panel too; an answer given meanwhile is sent
+;; to the new form.
 
 ;;; Code:
 
@@ -56,9 +62,13 @@
 (defvar-local opencode-pending-forms nil
   "Forms of this session awaiting an answer, oldest first.
 Each is a plist (:id :form :questions :call-id :index :answers
-:submitted): :questions are its fields as the question panel shows
-them (see `opencode-question-from-field'), :answers the state of each,
-\(MARKED-VECTOR . TEXT), and :index the question shown, or `submit'.")
+:submitted :reply :unasked): :questions are its fields as the question
+panel shows them (see `opencode-question-from-field'), :answers the
+state of each, \(MARKED-VECTOR . TEXT), and :index the question shown,
+or `submit'.  :submitted is non-nil once the user replied, until the
+service took the reply, and :reply, (CANCEL), tells how, as
+`opencode-form-send' takes it.  :unasked is non-nil while the service
+no longer has the form but asks its question again.")
 
 (defvar-local opencode--resolved-forms nil
   "IDs of forms recently resolved, never to be queued again.")
@@ -91,9 +101,26 @@ them (see `opencode-question-from-field'), :answers the state of each,
   (and value (seq-find (lambda (entry) (equal (plist-get entry key) value))
                        opencode-pending-forms)))
 
+(defun opencode--form-open-p (entry)
+  "Return non-nil when form ENTRY awaits an answer the service would take now."
+  (not (or (plist-get entry :submitted) (plist-get entry :unasked))))
+
 (defun opencode-open-forms ()
   "Return this buffer's forms awaiting an answer."
-  (seq-remove (lambda (entry) (plist-get entry :submitted)) opencode-pending-forms))
+  (seq-filter #'opencode--form-open-p opencode-pending-forms))
+
+(defun opencode--form-question-call (entry)
+  "Return the ID of the question tool's call asking form ENTRY, or nil for another form."
+  (and (opencode-form-question-p (plist-get entry :form)) (plist-get entry :call-id)))
+
+(defun opencode--form-title (entry)
+  "Return the short name of form ENTRY: its questions' headers, or its title.
+Every form of the question tool has the same title."
+  (let ((form (plist-get entry :form)))
+    (or (and (opencode-form-question-p form)
+             (mapconcat (lambda (question) (plist-get question :header)) (opencode--entry-questions entry) ", "))
+        (alist-get 'title form)
+        (plist-get entry :id))))
 
 (defun opencode--field-options (field)
   "Return the option labels of FIELD."
@@ -147,9 +174,13 @@ TITLE."
   (let ((data (opencode-block-data overlay)))
     (when (and (eq (plist-get data :type) 'tool)
                (not (member (plist-get data :status) '("completed" "error"))))
-      (when-let* ((entry (opencode--form-find :call-id (plist-get data :key))))
-        (unless (plist-get entry :submitted)
-          (opencode--set-form-waiting overlay t (alist-get 'title (plist-get entry :form))))))))
+      (opencode--form-mark (plist-get data :key)))))
+
+(defun opencode--form-mark (call-id)
+  "Mark the block of tool call CALL-ID as waiting while a form it asked is open."
+  (when-let* ((overlay (and call-id (opencode-block call-id))))
+    (let ((entry (seq-find (lambda (entry) (equal (plist-get entry :call-id) call-id)) (opencode-open-forms))))
+      (opencode--set-form-waiting overlay (and entry t) (alist-get 'title (plist-get entry :form))))))
 
 (defun opencode--form-block-finished (overlay)
   "Release the form tool block OVERLAY asked, once the call ended.
@@ -182,67 +213,152 @@ It holds its questions' bodies only when they are not written above it."
 ;;;; Queue
 
 (defun opencode-form-queue (form)
-  "Queue FORM in this session buffer, unless known.  Return its entry."
+  "Queue FORM in this session buffer, unless known.  Return its entry.
+A question asked again takes the place its call's form had in the queue."
   (let ((id (alist-get 'id form)))
     (unless (or (opencode--form-find :id id) (member id opencode--resolved-forms))
-      (let ((entry (opencode--form-entry form)))
-        (setq opencode-pending-forms (append opencode-pending-forms (list entry)))
-        (if-let* ((overlay (opencode--form-block entry)))
-            (opencode--set-form-waiting overlay t (alist-get 'title form))
-          (opencode-output-notice
-           (format "%s %s" (if (opencode-form-question-p form) "Question:" "Form:")
-                   (or (alist-get 'title form) id))
-           'opencode-attention))
-        (force-mode-line-update)
-        (opencode-request-state-changed)
-        (if (opencode-buffer-active-p (current-buffer))
-            (message "OpenCode question pending; %s answers it" (opencode-command-keys 'opencode-respond))
-          (opencode-notify-session
-           "OpenCode question"
-           (or (alist-get 'description (car (opencode-form-fields form))) (alist-get 'title form) "")
-           'question id)
-          (opencode-alert-session))
-        entry))))
+      (let* ((entry (opencode--form-entry form))
+             (call (opencode--form-question-call entry)))
+        (if-let* ((asked (and call (seq-find (lambda (asked) (equal (opencode--form-question-call asked) call))
+                                             opencode-pending-forms))))
+            (opencode--form-ask-again asked entry)
+          (setq opencode-pending-forms (append opencode-pending-forms (list entry)))
+          (if-let* ((overlay (opencode--form-block entry)))
+              (opencode--set-form-waiting overlay t (alist-get 'title form))
+            (opencode-output-notice
+             (format "%s %s" (if (opencode-form-question-p form) "Question:" "Form:")
+                     (or (alist-get 'title form) id))
+             'opencode-attention))
+          (force-mode-line-update)
+          (opencode-request-state-changed)
+          (if (opencode-buffer-active-p (current-buffer))
+              (message "OpenCode question pending; %s answers it" (opencode-command-keys 'opencode-respond))
+            (opencode-notify-session
+             "OpenCode question"
+             (or (alist-get 'description (car (opencode-form-fields form))) (alist-get 'title form) "")
+             'question id)
+            (opencode-alert-session))
+          entry)))))
+
+(defun opencode--form-note-resolved (id)
+  "Note that form ID is never to be queued again."
+  (unless (member id opencode--resolved-forms)
+    (push id opencode--resolved-forms)
+    (when (nthcdr 50 opencode--resolved-forms)
+      (setcdr (nthcdr 49 opencode--resolved-forms) nil))))
 
 (defun opencode--form-resolved (id)
   "Forget form ID of this buffer once answered or cancelled, by any client."
   (opencode-dismiss-notifications 'question id)
-  (unless (member id opencode--resolved-forms)
-    (push id opencode--resolved-forms)
-    (when (nthcdr 50 opencode--resolved-forms)
-      (setcdr (nthcdr 49 opencode--resolved-forms) nil)))
+  (opencode--form-note-resolved id)
   (when-let* ((entry (opencode--form-find :id id)))
     (setq opencode-pending-forms (delq entry opencode-pending-forms))
     (when (eq entry (plist-get opencode--active-form :entry))
       (opencode--form-close-panel))
-    (when-let* ((overlay (opencode--form-block entry)))
-      (opencode--set-form-waiting overlay nil))
-    (force-mode-line-update)
-    (opencode-request-state-changed)))
+    (opencode--form-changed entry)))
+
+(defun opencode--form-changed (entry)
+  "Show that form ENTRY opened or ceased to wait for an answer."
+  (opencode--form-mark (plist-get entry :call-id))
+  (force-mode-line-update)
+  (opencode-request-state-changed))
+
+;;;; Questions asked again
+
+(defun opencode--form-await (entry &optional gone)
+  "Keep form ENTRY, which the service no longer has, if it asks it again.
+Return nil when it never does, as when GONE, the session's directory
+being deleted.  The transcript tells when a prompt must come first."
+  (let ((fate (opencode-lost-request-fate (opencode--form-question-call entry) gone)))
+    (unless (eq fate 'lost)
+      (plist-put entry :unasked t)
+      (opencode--form-changed entry)
+      (when (eq fate 'suspended)
+        (opencode-suspended-request-notice (opencode--form-title entry)))
+      t)))
+
+(defun opencode--form-same-questions-p (one other)
+  "Return non-nil when questions ONE and OTHER take the same answers."
+  (cl-flet ((shape (question)
+              (list (plist-get question :key) (plist-get question :kind) (plist-get question :question)
+                    (mapcar (lambda (option) (plist-get option :value)) (plist-get question :options)))))
+    (equal (mapcar #'shape one) (mapcar #'shape other))))
+
+(defun opencode--form-ask-again (entry new)
+  "Have form ENTRY ask NEW, the entry of the form asking its question again.
+What was chosen and typed stays, in the panel too, and a reply the
+service lost is sent again, unless the questions are no longer the
+same.  The user, told of the question once, is not told again.  Return
+ENTRY."
+  (let ((old (plist-get entry :id))
+        (same (opencode--form-same-questions-p (opencode--entry-questions entry) (plist-get new :questions))))
+    (opencode--form-note-resolved old)
+    (opencode-rename-notification 'question old (plist-get new :id))
+    (dolist (key '(:id :form :unasked))
+      (plist-put entry key (plist-get new key)))
+    (unless same
+      (dolist (key '(:questions :index :answers :submitted :reply))
+        (plist-put entry key (plist-get new key)))
+      (when (eq entry (plist-get opencode--active-form :entry))
+        (setq opencode--active-form nil)
+        (opencode-question-close)
+        (message "The OpenCode question changed; %s answers it" (opencode-command-keys 'opencode-respond))))
+    (opencode--form-changed entry)
+    (when (plist-get entry :submitted)
+      (opencode--form-post entry))
+    entry))
+
+(defun opencode--forms-turn-ended (_outcome)
+  "Tell of the questions this session's turn ended without asking again.
+Their calls still run: the next turn asks them first."
+  (dolist (entry (copy-sequence opencode-pending-forms))
+    (when (plist-get entry :unasked)
+      (if (opencode-question-call-running-p (opencode--form-question-call entry))
+          (opencode-suspended-request-notice (opencode--form-title entry))
+        (opencode--form-resolved (plist-get entry :id))))))
+
+(add-hook 'opencode-turn-ended-functions #'opencode--forms-turn-ended)
+
+;;;; Replies
 
 (defun opencode-form-send (entry &optional cancel)
   "Reply to form ENTRY with its saved answers, or CANCEL it.
 A CANCEL that is a string is what the agent is told of the dismissal;
-otherwise, it is told the form was dismissed."
+otherwise, it is told the form was dismissed.  A reply to a question
+the service is to ask again is sent once it does."
+  (opencode-dismiss-notifications 'question (plist-get entry :id))
+  (plist-put entry :submitted t)
+  (plist-put entry :reply (list cancel))
+  (force-mode-line-update)
+  (opencode-request-state-changed)
+  (unless cancel
+    (opencode-handed-back 'question))
+  (if (plist-get entry :unasked)
+      (opencode--form-reply-kept)
+    (opencode--form-post entry)))
+
+(defun opencode--form-reply-kept ()
+  "Say that a reply waits for the service to ask its question again."
+  (message "OpenCode gets your reply once it asks the question again"))
+
+(defun opencode--form-post (entry)
+  "Send the service the user's reply to form ENTRY."
   (let ((id (plist-get entry :id))
-        (buffer (current-buffer)))
-    (opencode-dismiss-notifications 'question id)
-    (plist-put entry :submitted t)
-    (force-mode-line-update)
-    (opencode-request-state-changed)
-    (unless cancel
-      (opencode-handed-back 'question))
+        (cancel (car (plist-get entry :reply))))
     (cl-flet ((failed (error)
-                (if (eql (opencode-error-status error) 404)
-                    (progn (opencode--form-resolved id)
-                           (message "The OpenCode question is no longer pending"))
-                  (with-current-buffer buffer
-                    (plist-put entry :submitted nil)
-                    (force-mode-line-update)
-                    (opencode-request-state-changed))
+                (cond
+                 ;; Asked again meanwhile, which sent the reply again.
+                 ((not (equal id (plist-get entry :id))))
+                 ((not (eql (opencode-error-status error) 404))
+                  (plist-put entry :submitted nil)
+                  (opencode--form-changed entry)
                   (message "OpenCode %s failed (%s); %s retries"
                            (if cancel "dismissal" "reply") (opencode-error-describe error)
-                           (opencode-command-keys 'opencode-respond)))))
+                           (opencode-command-keys 'opencode-respond)))
+                 ((and (memq entry opencode-pending-forms) (opencode--form-await entry))
+                  (opencode--form-reply-kept))
+                 (t (opencode--form-resolved id)
+                    (message "The OpenCode question is no longer pending")))))
       (if cancel
           (opencode-request 'delete (format "/api/session/%s/form/%s" opencode-session-id id)
                             :query `((message . ,(if (stringp cancel) cancel "dismissed")))
@@ -338,7 +454,7 @@ session first."
               (data (opencode-block-data overlay))
               ((equal (plist-get data :tool) "question"))
               (entry (opencode--form-find :call-id (plist-get data :key))))
-    (unless (plist-get entry :submitted) entry)))
+    (and (opencode--form-open-p entry) entry)))
 
 (defun opencode-form-dismiss (session-id id message)
   "Dismiss form ID of session SESSION-ID, telling the agent MESSAGE.
@@ -384,36 +500,46 @@ alone."
                                      :callback (lambda (_info) (opencode-form-queue form)))))))
 
 (defun opencode--form-settled (event)
-  "Forget the form EVENT says was answered or cancelled, by any client."
-  (let ((data (alist-get 'data event)))
+  "Settle the form EVENT says was answered or cancelled, by any client.
+A service that stops cancels its forms too, yet leaves the calls of the
+questions it asks again running.  A question the user dismissed ends
+its call at once, which forgets it."
+  (let* ((data (alist-get 'data event))
+         (id (alist-get 'id data)))
     (opencode-with-session-buffer (alist-get 'sessionID data)
-      (opencode--form-resolved (alist-get 'id data)))))
+      (let ((entry (and (equal (alist-get 'type event) "form.cancelled") (opencode--form-find :id id))))
+        (unless (and entry (opencode--form-await entry))
+          (opencode--form-resolved id))))))
 
 (defun opencode-form-sync (&optional _info callback)
   "Reconcile this buffer's form queue with the server's pending forms.
 Only forms queued before the request started are forgotten, so one asked
 or answered meanwhile is not misfiled; a forgotten form whose block never
-completed was lost by the server and is reported.  A session whose
-directory is gone has none.  CALLBACK, when given, is called with no
-argument in this buffer afterwards, even when the request failed."
+completed was lost by the server and is reported, unless the server asks
+it again (see `opencode--form-await').  A session whose directory is
+gone has none.  CALLBACK, when given, is called with no argument in this
+buffer afterwards, even when the request failed."
   (if (not opencode-session-id)
       (when callback (funcall callback))
-    (let ((known (opencode-open-forms)))
-      (cl-flet ((reconcile (forms)
+    (let ((known (mapcar (lambda (entry) (cons entry (plist-get entry :id))) (opencode-open-forms))))
+      (cl-flet ((reconcile (forms &optional gone)
+                  ;; First: a question asked again takes the place of its lost form.
+                  (mapc #'opencode-form-queue forms)
                   (let ((ids (mapcar (lambda (form) (alist-get 'id form)) forms)))
-                    (dolist (entry known)
+                    (pcase-dolist (`(,entry . ,id) known)
                       (when (and (memq entry opencode-pending-forms)
-                                 (not (plist-get entry :submitted))
-                                 (not (member (plist-get entry :id) ids)))
+                                 (opencode--form-open-p entry)
+                                 (equal (plist-get entry :id) id)
+                                 (not (member id ids))
+                                 (not (opencode--form-await entry gone)))
                         (let ((overlay (opencode--form-block entry)))
-                          (opencode--form-resolved (plist-get entry :id))
+                          (opencode--form-resolved id)
                           (unless (and overlay (member (plist-get (opencode-block-data overlay) :status)
                                                        '("completed" "error")))
                             (opencode-output-notice
                              (format "The OpenCode service no longer has the question “%s”; answer it in a normal message."
-                                     (or (alist-get 'title (plist-get entry :form)) (plist-get entry :id)))
-                             'opencode-attention)))))
-                    (mapc #'opencode-form-queue forms))))
+                                     (opencode--form-title entry))
+                             'opencode-attention))))))))
         (opencode-request
          'get (format "/api/session/%s/form" opencode-session-id)
          :then (lambda (response)
@@ -421,7 +547,7 @@ argument in this buffer afterwards, even when the request failed."
                  (when callback (funcall callback)))
          :else (lambda (error)
                  (if (opencode-location-not-found-p error)
-                     (reconcile nil)
+                     (reconcile nil t)
                    (message "OpenCode question sync failed: %s" (opencode-error-describe error)))
                  (when callback (funcall callback))))))))
 

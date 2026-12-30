@@ -91,6 +91,13 @@ Removal failures are reported without interrupting the session."
           (funcall (cdr entry))
         (error (message "OpenCode: cannot dismiss a notification: %s" (error-message-string err)))))))
 
+(defun opencode-rename-notification (kind old new)
+  "Have the notification of request OLD of KIND stand for request NEW.
+That is the same request, asked again under another ID."
+  (dolist (entry opencode--notification-dismissers)
+    (when (equal (car entry) (cons kind old))
+      (setcar entry (cons kind new)))))
+
 (defun opencode-dismiss-turn-notifications ()
   "Dismiss the previous outcome and retry notifications of this session."
   (dolist (kind '(finished failed interrupted retry))
