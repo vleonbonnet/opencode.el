@@ -90,13 +90,17 @@ for (const line of lines) {
   if (request.encodeError) note(key, `body cannot be encoded: ${request.encodeError}`, request.test)
   const params = (route.op.parameters ?? []).filter((p) => p.in === "query")
   for (const [name, raw] of Object.entries<string>(request.query ?? {})) {
-    const param = params.find((p) => p.name === name)
+    // A deepObject parameter's members come one by one, as name[member].
+    const [, object, member] = name.match(/^([^[]+)\[([^\]]+)\]$/) ?? []
+    const param = params.find((p) => (p.style === "deepObject" ? p.name === object : p.name === name))
     if (!param) {
       note(key, `undocumented query parameter ${name}=${raw}`, request.test)
       continue
     }
-    const value = decodeQuery(raw, param.schema)
-    const validate = validator(`${key}?${name}`, param.schema)
+    const value = member
+      ? { [member]: decodeQuery(raw, param.schema.properties?.[member]) }
+      : decodeQuery(raw, param.schema)
+    const validate = validator(`${key}?${param.name}`, param.schema)
     if (!validate(value)) note(key, `query ${name}=${raw}: ${ajv.errorsText(validate.errors)}`, request.test)
   }
   for (const param of params.filter((p) => p.required)) {
