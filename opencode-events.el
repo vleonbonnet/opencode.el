@@ -255,7 +255,7 @@ SERVICE is nil for the local service.  Handlers run for it."
         (opencode-events--handle event)))
     (when (opencode-sv opencode-events--queue)
       (setf (opencode-sv opencode-events--dispatch-timer)
-            (apply #'run-at-time 0 nil #'opencode-events--dispatch (opencode--timer-arguments))))))
+            (apply #'opencode-run-slice #'opencode-events--dispatch (opencode--timer-arguments))))))
 
 (defun opencode-events-dispatch-now ()
   "Dispatch every queued event of the current service at once."

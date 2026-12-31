@@ -44,10 +44,12 @@
 (defvar desktop-save-buffer)
 
 (defcustom opencode-desktop-restore-timeout 60
-  "Seconds a session buffer may take to restore before it reports failure.
-They count from the moment its restore begins: once the service is
-ready, the saved buffers restore one at a time, and waiting for the
-others counts for nothing."
+  "Seconds a session buffer being restored may wait for the service.
+Once they pass with nothing written in the buffer, it reports failure.
+They count from the moment its restore begins, and again each time some
+of the transcript is written: once the service is ready, the saved
+buffers restore one at a time, and neither waiting for the others nor
+writing a long transcript counts."
   :type 'natnum
   :group 'opencode)
 
@@ -207,13 +209,22 @@ beside them."
            (opencode--desktop-enqueue)))
        (opencode--desktop-current attempt (text) (opencode--desktop-fail text))))))
 
+(defun opencode--desktop-watch (attempt)
+  "Fail ATTEMPT to restore this buffer once the service leaves it waiting.
+See `opencode-desktop-restore-timeout'."
+  (let ((tick (buffer-chars-modified-tick)))
+    (setq opencode--desktop-timer
+          (opencode-run-at-deadline
+           opencode-desktop-restore-timeout
+           (opencode--desktop-current attempt ()
+             (if (= tick (buffer-chars-modified-tick))
+                 (opencode--desktop-fail "Timed out restoring the session")
+               (opencode--desktop-watch attempt)))))))
+
 (defun opencode--desktop-begin (attempt)
   "Restore this buffer for ATTEMPT, its deadline counting from now."
-  (setq opencode--desktop-timer
-        (run-at-time opencode-desktop-restore-timeout nil
-                     (opencode--desktop-current attempt ()
-                       (opencode--desktop-fail "Timed out restoring the session"))))
   (opencode--desktop-notice "Restoring the OpenCode session…")
+  (opencode--desktop-watch attempt)
   (opencode--desktop-fetch attempt))
 
 (defun opencode--desktop-fetch (attempt)

@@ -164,6 +164,68 @@ killed afterwards."
         (should (string-match-p "Database busy" (buffer-string)))
         (should (equal (plist-get (funcall desktop-save-buffer nil) :session-id) id))))))
 
+(defun opencode-test-wait-restored ()
+  "Wait until this buffer's restore ends."
+  (let ((end (+ (float-time) 10)))
+    (while (and opencode--desktop-attempt (< (float-time) end))
+      (accept-process-output nil 0.05))))
+
+(ert-deftest opencode-test-desktop-failure-stops-replay ()
+  "A restore that fails while its transcript is written writes no more of it."
+  (opencode-test-with-desktop
+    (let* ((opencode-replay-slice 1e-9)
+           (rendered 0)
+           (replay (symbol-function 'opencode-replay-message))
+           (messages nil)
+           (buffer (opencode-desktop-restore nil "*stopped*"
+                                             (opencode-test-desktop-entry (opencode-test-scenario "text")))))
+      (push buffer placeholders)
+      (cl-letf (((symbol-function 'opencode-replay-message)
+                 (lambda (message) (cl-incf rendered) (funcall replay message)))
+                ((symbol-function 'message)
+                 (lambda (format &rest arguments) (push (apply #'format-message format arguments) messages))))
+        (opencode-test-service-ready)
+        (with-current-buffer buffer
+          (should (derived-mode-p 'opencode-session-mode))
+          (should (= rendered 1))
+          (opencode--desktop-fail "Gave up")
+          (let ((text (buffer-string)))
+            (accept-process-output nil 0.3)
+            (should (equal (buffer-string) text)))
+          (should (derived-mode-p 'opencode-desktop-pending-mode)))
+        (should (= rendered 1))
+        (should-not (seq-filter (lambda (text) (string-search "cannot render" text)) messages))
+        ;; Tried again, it is written whole.
+        (with-current-buffer buffer
+          (opencode-desktop-retry t)
+          (opencode-test-service-ready)
+          (opencode-test-wait-restored)
+          (should (derived-mode-p 'opencode-session-mode))
+          (should-not opencode--desktop-data))
+        (should (> rendered 2))))))
+
+(ert-deftest opencode-test-desktop-writing-is-no-stall ()
+  "A transcript that takes longer to write than the deadline is still restored."
+  (opencode-test-with-desktop
+    (let* ((opencode-replay-slice 1e-9)
+           (opencode-desktop-restore-timeout 0.1)
+           (replay (symbol-function 'opencode-replay-message))
+           (start nil)
+           (buffer (opencode-desktop-restore nil "*slow to write*"
+                                             (opencode-test-desktop-entry (opencode-test-scenario "text")))))
+      (push buffer placeholders)
+      (cl-letf (((symbol-function 'opencode-replay-message)
+                 (lambda (message)
+                   (let ((end (+ (float-time) 0.3))) (while (< (float-time) end)))
+                   (funcall replay message))))
+        (setq start (float-time))
+        (opencode-test-service-ready)
+        (with-current-buffer buffer
+          (opencode-test-wait-restored)
+          (should (> (- (float-time) start) 0.3))
+          (should (derived-mode-p 'opencode-session-mode))
+          (should-not opencode--desktop-data))))))
+
 (ert-deftest opencode-test-desktop-superseded ()
   "A placeholder whose session was opened meanwhile gives way to that buffer."
   (opencode-test-with-desktop

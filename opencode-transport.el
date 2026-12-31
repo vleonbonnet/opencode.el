@@ -288,7 +288,7 @@ FRESH non-nil sends it on a new one."
           (setf (opencode-transport-exchange-connection exchange) connection)
           (when-let* ((seconds (opencode-transport-exchange-connect-timeout exchange)))
             (setf (opencode-transport-exchange-connect-timer exchange)
-                  (run-at-time seconds nil #'opencode-transport--expire exchange t))))
+                  (opencode-run-at-deadline seconds #'opencode-transport--expire exchange t))))
       (error
        (kill-buffer buffer)
        ;; Its callers expect it to settle later, never during their call.
@@ -803,7 +803,7 @@ arrives, and THEN receives nil once the body ends.
      (t
       (when timeout
         (setf (opencode-transport-exchange-timer exchange)
-              (run-at-time timeout nil #'opencode-transport--expire exchange nil)))
+              (opencode-run-at-deadline timeout #'opencode-transport--expire exchange nil)))
       (if relay
           (opencode-transport--relay exchange relay method path headers
                                      (cond ((null body) nil)

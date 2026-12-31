@@ -125,6 +125,25 @@ Each label stands for its attachment, which the next prompt carries."
         (should (string-search "boom" (car reported)))
         (opencode-test-check-kept-attachments uri)))))
 
+(ert-deftest opencode-test-reload-during-a-reload-keeps-input ()
+  "Reloading while the transcript is still written writes it once and keeps the input."
+  (opencode-test-with-server
+    (with-current-buffer (opencode-test-open (opencode-test-scenario "text"))
+      (let ((uri (opencode-test-type-attachments))
+            (transcript (buffer-substring-no-properties (point-min) (opencode-pmark)))
+            (opencode-replay-slice 1e-9)
+            (done nil))
+        (opencode--render-again (lambda () (push 'first done)))
+        (should-not done)
+        (opencode--render-again (lambda () (push 'second done)))
+        (should-not done)
+        (let ((end (+ (float-time) 5)))
+          (while (and (length< done 2) (< (float-time) end))
+            (accept-process-output nil 0.05)))
+        (should (equal done '(second first)))
+        (should (equal (buffer-substring-no-properties (point-min) (opencode-pmark)) transcript))
+        (opencode-test-check-kept-attachments uri)))))
+
 (ert-deftest opencode-test-catch-up-rendering-whole-keeps-attachments ()
   "Catching up by rendering the whole transcript again keeps the input's attachments."
   (opencode-test-with-transcript (opencode-test-long-transcript 2)

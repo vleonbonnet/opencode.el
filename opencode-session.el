@@ -245,8 +245,11 @@ Nothing replayed is live: it never runs the hooks of live events, such
 as those processing the files an edit changed.")
 
 (defvar-local opencode--render-generation 0
-  "Count of the times the transcript was erased or cut.
-A replay sliced over timers stops when it changes.")
+  "Count of the times the transcript was erased, cut or given up.
+What fetches or replays the transcript stops when it changes.  It
+survives a change of mode, after which it would otherwise count from 0
+again, and the replay the change ended go on.")
+(put 'opencode--render-generation 'permanent-local t)
 
 (defvar-local opencode--turn-errors nil
   "Error messages already shown during the current turn.")
@@ -864,6 +867,7 @@ For `kill-buffer-hook': whatever kills it, its own service's registration."
 
 (defun opencode--session-cleanup-1 ()
   "Release this buffer's process, registration and files, as `opencode--session-cleanup'."
+  (cl-incf opencode--render-generation)
   (opencode-dismiss-notifications)
   (when (and opencode-session-id
              (eq (gethash opencode-session-id (opencode-sv opencode-session-buffers)) (current-buffer)))
@@ -1403,6 +1407,10 @@ where what follows that message is rendered.")
 (defvar-local opencode--loading nil
   "Non-nil while this buffer's transcript is being fetched and written whole.")
 
+(defvar-local opencode--load-waiters nil
+  "What waits for this buffer's transcript to load, latest first, as (CALLBACK . ELSE).
+See `opencode-session-load'.")
+
 (defvar-local opencode--pinned nil
   "Non-nil while this buffer's windows show its start, as its transcript is written whole.
 Its windows and point go to its end once it is written.")
@@ -1682,45 +1690,62 @@ event among them, so that applying them leaves the status they lead to."
     (setq opencode--resync-wanted nil)
     (opencode--resync-enqueue (current-buffer))))
 
-(defun opencode--load-failure (else)
-  "Return the handler of a failed load: follow events again, then call ELSE.
-Without ELSE, the failure is reported."
-  (lambda (error)
-    (opencode--loaded)
-    (if else
-        (funcall else error)
+(defun opencode--take-load-waiters ()
+  "Return what waited for the transcript to load, oldest first, and forget it."
+  (prog1 (nreverse opencode--load-waiters)
+    (setq opencode--load-waiters nil)))
+
+(defun opencode--load-failed (error)
+  "Follow events again after a load failed with ERROR, and tell what waited for it.
+The failure is reported when something waited without an ELSE."
+  (opencode--loaded)
+  (let ((waiters (opencode--take-load-waiters)))
+    (dolist (waiter waiters)
+      (when (cdr waiter) (funcall (cdr waiter) error)))
+    (unless (and waiters (seq-every-p #'cdr waiters))
       (opencode-report-error (opencode-error-describe error)))))
 
 (defun opencode-session-load (&optional callback else)
   "Replay this session's transcript, then adopt its status and run CALLBACK.
 ELSE, when given, receives the `opencode-error' of a failed request.
-The session's events are withheld meanwhile, then applied."
+The session's events are withheld meanwhile, then applied.  A load begun
+again before it ends, once the transcript was erased, stops there: the
+later one runs both their callbacks."
+  (push (cons callback else) opencode--load-waiters)
   (let ((id opencode-session-id)
-        (else (opencode--load-failure else)))
+        (generation opencode--render-generation))
     (setq opencode--loading t
           opencode--pinned t)
     (opencode--hold)
-    ;; The inbox first: a prompt delivered after it is in the messages.
-    (opencode-inbox-fetch
-     (lambda ()
-       (opencode--fetch-messages
-        id
-        (lambda (messages)
-          (opencode-replay-messages
-           messages
-           (lambda ()
-             (opencode-request
-              'get "/api/session/active"
-              :else else
-              :then (lambda (response)
-                      (opencode--unpin)
-                      (opencode--show-status
-                       (opencode--status-after-fetch
-                        (assq (intern id) (opencode-request-data response))))
-                      (run-hooks 'opencode-session-replayed-hook)
-                      (opencode--loaded)
-                      (when callback (funcall callback)))))))
-        else)))))
+    (cl-flet ((still (function)
+                (lambda (&rest arguments)
+                  (when (= generation opencode--render-generation)
+                    (apply function arguments)))))
+      ;; The inbox first: a prompt delivered after it is in the messages.
+      (opencode-inbox-fetch
+       (still
+        (lambda ()
+          (opencode--fetch-messages
+           id
+           (still
+            (lambda (messages)
+              (opencode-replay-messages
+               messages
+               (lambda ()
+                 (opencode-request
+                  'get "/api/session/active"
+                  :else (still #'opencode--load-failed)
+                  :then (still
+                         (lambda (response)
+                           (opencode--unpin)
+                           (opencode--show-status
+                            (opencode--status-after-fetch
+                             (assq (intern id) (opencode-request-data response))))
+                           (run-hooks 'opencode-session-replayed-hook)
+                           (opencode--loaded)
+                           (dolist (waiter (opencode--take-load-waiters))
+                             (when (car waiter) (funcall (car waiter)))))))))))
+           (still #'opencode--load-failed))))))))
 
 (defun opencode--session-revert (&rest _)
   "Reload the transcript, as `revert-buffer' does in a session buffer."
@@ -2162,7 +2187,7 @@ its windows show its start between slices."
                             (if (not left)
                                 (when then (funcall then))
                               (when opencode--pinned (opencode--pin-viewport))
-                              (run-at-time 0 nil #'slice left)))))))))
+                              (opencode-run-slice #'slice left)))))))))
       (slice messages))))
 
 (defun opencode--pin-viewport (&optional end)

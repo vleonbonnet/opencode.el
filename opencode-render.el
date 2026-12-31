@@ -889,7 +889,7 @@ The rest are deleted from a timer, a slice at a time."
         (while (progn (when orphans (treesit-parser-delete (pop orphans)))
                       (and orphans (< (float-time) deadline))))
         (when orphans
-          (run-at-time 0 nil #'opencode--prune-parsers-slice buffer))))))
+          (opencode-run-slice #'opencode--prune-parsers-slice buffer))))))
 
 (defun opencode-prune-parsers-later ()
   "Delete this buffer's orphan parsers from a timer, a slice at a time, if any.
@@ -964,7 +964,7 @@ whose overlays end there or before."
             (cons start end)))
     (unless (timerp opencode--finished-parsers-timer)
       (setq opencode--finished-parsers-timer
-            (run-at-time 0 nil #'opencode--drop-finished-parsers (current-buffer))))))
+            (opencode-run-slice #'opencode--drop-finished-parsers (current-buffer))))))
 
 (defun opencode--drop-finished-parsers (buffer)
   "Delete the parsers of BUFFER's finished text noted, for `opencode--prune-slice' seconds.

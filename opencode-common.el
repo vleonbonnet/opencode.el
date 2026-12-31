@@ -649,6 +649,51 @@ TEXT is shown as a terminal would show it; see `opencode-terminal-text'."
                                  content))))
     (when texts (string-join texts "\n"))))
 
+;;;; Timers of a busy Emacs
+
+;; While Emacs waits for input, it runs the timers that are due,
+;; redisplays, and starts over as long as any timer ran, before it reads
+;; its processes and sockets (`wait_reading_process_output').
+
+(defun opencode--slice (function arguments)
+  "Read what Emacs's processes and sockets hold, then call FUNCTION with ARGUMENTS."
+  (accept-process-output nil 0)
+  (apply function arguments))
+
+(defun opencode-run-slice (function &rest arguments)
+  "Call FUNCTION with ARGUMENTS from a timer, the next slice of a long work.
+Emacs reads its processes and sockets first.  A chain of plain timers,
+each scheduling the next at 0, or sooner than a redisplay takes, would
+keep it from reading anything until the work ends.  FUNCTION must check
+that its work still stands: what Emacs reads may end it, too late to
+cancel the timer.  Return the timer."
+  (run-at-time 0 nil #'opencode--slice function arguments))
+
+(defun opencode-run-at-deadline (seconds function &rest arguments)
+  "Call FUNCTION with ARGUMENTS once SECONDS passed without an answer.
+A deadline that passed while Emacs was busy would come before the answer
+that arrived meanwhile, not read yet.  So FUNCTION waits for a further
+second, or SECONDS if fewer, during which Emacs was free to read: one
+that ends late, Emacs being busy again, is followed by another.  Return
+the timer, which `cancel-timer' cancels at any point."
+  (let ((grace (min 1 seconds))
+        (timer (timer-create))
+        (due nil))
+    (cl-flet ((start (delay)
+                (timer-set-time timer (timer-relative-time nil delay))
+                (timer-activate timer)))
+      (timer-set-function
+       timer (lambda ()
+               (let ((now (float-time)))
+                 (if (and due (< (- now due) (/ grace 2.0)))
+                     (apply function arguments)
+                   (setq due (+ now grace))
+                   (start grace)))))
+      (start seconds))
+    timer))
+
+;;;; Identifiers
+
 (defvar opencode--id-last-time 0
   "Millisecond timestamp of the last generated identifier.")
 
