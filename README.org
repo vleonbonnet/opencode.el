@@ -81,6 +81,8 @@ Archiving a session (=opencode-session-archive=) hides it from the pickers and f
 
 Sending to an archived session brings it back first: a prompt, a slash command or a shell command sent from its buffer, queued input included, and a prompt or command sent with =opencode-session-send= or =opencode-session-command=, such as drover's and its scheduled ones. The input is sent once the service restored the session; the send checks run before, so input they keep restores nothing. Input sent meanwhile, from the buffer or elsewhere, waits for the same restore, and everything goes in the order it was sent; =RET= again while the input at the prompt waits only says so. Were the restore refused, nothing is sent: input typed at the prompt stays there, a notice in the buffer says why, and a caller of =opencode-session-send= gets the restore's error in its ELSE. Other sessions send as before, without a request more.
 
+A turn may also start in an archived session without passing through these functions: an automation of the service, another client or another host sent its prompt. With =opencode-restore-working-sessions= non-nil, such a session leaves the archive as its turn starts; a function there tells, from the session's ID, which sessions do.
+
 These functions also act on a session by its ID, with or without a buffer: =opencode-session-interrupt=, =opencode-session-last-reply=, =opencode-session-last-turn= (a recap of the last turn: its prompt and the command line that made it, if any, the agent's last reply since, the error it ended with, the files it changed with their added and deleted lines), =opencode-session-diff= (the files the last turn, or every turn, changed, with their patches, as the service diffs its snapshots of the working tree, files Git does not track included), =opencode-respond-session=, =opencode-rename-session= (ID and TITLE), =opencode-session-delete= (without confirmation; it kills the session's buffer), =opencode-session-fork= (the whole session, or what precedes a message ID; the fork is shown) and =opencode-session-compact=. =opencode-session-interrupt= and =opencode-session-delete= take an optional THEN and ELSE, as =opencode-session-archive= does: THEN once the service answered, with whether a turn was interrupted for the first, which is otherwise told in the echo area, once the buffer is killed for the second; ELSE with the error of a refusal, which is otherwise reported. drover acting on thousands of sessions keeps a few such requests in flight from them.
 
 * Session buffers
@@ -163,6 +165,17 @@ The mode line shows the session's status, title, agent, model, variant, provider
 Each paragraph of the transcript has a tree-sitter parser of its own, which goes with its text. Earlier versions left parsers behind, which slowed every change of the buffer; a session buffer deletes them by itself, a little at a time, once it is first redrawn, and =opencode-session-prune-parsers= deletes them at once, in every session buffer with a prefix argument.
 
 The buffer of a session that was not used for =opencode-close-unused-after= days, 30 by default, closes by itself: nothing happened in the session, and its buffer showed in no window. Each garbage collection goes through the text properties of every transcript open, so old buffers make Emacs stop longer. A buffer stays open while its session runs a turn or waits for you, and while it holds text you did not send. The session itself stays in the service, and opening it reads it again. =*Messages*= names each buffer closed. Set the option to nil to keep every buffer.
+
+** Tables drawn with box borders
+
+Markdown tables are aligned in place, their markup kept. To have them drawn with box borders, their markup converted, long cells wrapped, and as wide as the window, install [[https://github.com/vleonbonnet/agent-shell][this version of agent-shell]], whose renderer draws them, and set:
+
+#+begin_src elisp
+  (setopt opencode-render-table-function #'opencode-tables-render
+          opencode-rerender-tables-function #'opencode-tables-reflow)
+#+end_src
+
+An Org link in a cell shows as its description, a button that opens it. Copying from a drawn table gives the Markdown rows it touches, links whole, or the text alone when it lies within one cell. The original agent-shell does not number the rows it draws, so with it, rows copy as drawn.
 
 * Pending prompts
 

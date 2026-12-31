@@ -280,5 +280,33 @@ the service answered; the prompts then go in the order they were sent."
         (should (equal (alist-get 'files body) files))
         (should (equal (alist-get 'agents body) agents))))))
 
+(ert-deftest opencode-test-archived-session-given-a-turn-restores ()
+  "An archived session starting a turn is restored as `opencode-restore-working-sessions' says."
+  (opencode-test-with-archived
+    (let ((id opencode-session-id)
+          (inhibit-message t))
+      (cl-flet ((restores (choice old new)
+                  (opencode--note-archived id 1000)
+                  (setq opencode-test-requests nil)
+                  (let ((opencode-restore-working-sessions choice))
+                    (run-hook-with-args 'opencode-state-change-functions id old new))
+                  (equal (opencode-test-archive-traffic) '((patch ((archived . :false)))))))
+        (should (restores t 'idle 'working))
+        (should-not (restores nil 'idle 'working))
+        ;; The turn had started already, or is over.
+        (should-not (restores t 'working 'waiting))
+        (should-not (restores t 'working 'done))
+        (should (restores (lambda (session) (equal session id)) 'idle 'working))
+        (should-not (restores #'ignore 'idle 'working))
+        ;; A session of another host's service is that host's to restore.
+        (cl-letf (((symbol-function 'opencode-service-remote-p) (lambda (&rest _) t)))
+          (should-not (restores t 'idle 'working)))
+        ;; A session out of the archive has nothing to leave.
+        (opencode--note-archived id nil)
+        (setq opencode-test-requests nil)
+        (let ((opencode-restore-working-sessions t))
+          (run-hook-with-args 'opencode-state-change-functions id 'idle 'working))
+        (should-not (opencode-test-archive-traffic))))))
+
 (provide 'opencode-archive-test)
 ;;; opencode-archive-test.el ends here

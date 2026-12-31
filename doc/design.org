@@ -15,6 +15,7 @@
 | =opencode-jobs.el=        | Background jobs: the service's listing and lifecycle events, shared by session status and the blocks of calls that launched them                          |
 | =opencode-render.el=      | Output and prompt management, fontification that survives Markdown, the transcript's parsers, tables, prompt-only undo, the read-only transcript, text the user edits in a result |
 | =opencode-links.el=       | File, Org and Markdown links in the transcript                                                                                                            |
+| =opencode-tables.el=     | Tables drawn with agent-shell's renderer, and copied as the Markdown they were drawn from; loaded only when the options name its functions                 |
 | =opencode-changes.el=     | What calls change in files: shell commands with their heredocs in their languages, predicted replacements, reported diffs                                |
 | =opencode-blocks.el=      | Collapsible reasoning, tool and notice blocks, their summaries and boxes, groups of earlier turns, fitting to the window                                  |
 | =opencode-session.el=     | Session buffers: opening, replay, catching up after a reconnection, live events, sending, attachments, agent and model, navigation; actions by session ID |

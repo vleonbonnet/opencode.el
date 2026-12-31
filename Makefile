@@ -6,6 +6,9 @@
 EMACS ?= emacs
 DEPS ?= $(HOME)/.emacs.d/elpaca/builds
 DEP_PATH = $(foreach dep,transient cond-let compat llama,-L $(abspath $(DEPS))/$(dep))
+# The optional package whose renderer opencode-tables.el uses: its tests are skipped without it.
+AGENT_SHELL ?= $(DEPS)/agent-shell
+DEP_PATH += $(if $(wildcard $(AGENT_SHELL)),-L $(abspath $(AGENT_SHELL)))
 LOAD_PATH = -L . -L test $(DEP_PATH)
 # Stale byte code must never shadow an edited source, in builds or tests.
 PREFER_NEWER = --eval '(setq load-prefer-newer t)'

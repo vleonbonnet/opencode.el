@@ -88,6 +88,16 @@ Each function receives the outcome: `succeeded', `failed' or `interrupted'."
   :type 'hook
   :group 'opencode)
 
+(defcustom opencode-restore-working-sessions nil
+  "Whether an archived session leaves the archive once it starts a turn.
+`opencode-session-send' restores a session before sending to it.  This is
+for the turns started without it, by the service's automations, another
+client or another host.  A function is called with the session's ID, and
+the session stays archived when it returns nil.  A session of a remote
+service is left to the Emacs of its host."
+  :type '(choice (const :tag "Never" nil) (const :tag "Always" t) function)
+  :group 'opencode)
+
 (defcustom opencode-before-send-functions nil
   "Abnormal hook run before a prompt or command is sent.
 Each function receives a plist (:kind :text :name) and may return
@@ -5174,12 +5184,27 @@ The session shown in the selected window is marked viewed."
               ((opencode-buffer-active-p buffer)))
     (opencode-session-view id)))
 
+(defun opencode--restore-working (id old new)
+  "Restore session ID from the archive when it starts a turn, from status OLD to NEW.
+See `opencode-restore-working-sessions'."
+  (let ((active '(working retrying waiting)))
+    (when (and opencode-restore-working-sessions
+               (memq new active)
+               (not (memq old active))
+               (not (opencode-service-remote-p))
+               (opencode-session-archived-p id)
+               (or (eq opencode-restore-working-sessions t)
+                   (funcall opencode-restore-working-sessions id)))
+      (opencode-session-archive
+       id t (lambda (_info) (message "Restored %s from the archive: it started a turn" id))))))
+
 (add-hook 'window-selection-change-functions #'opencode--selection-changed)
 ;; A session buffer also becomes active by being shown in the selected
 ;; window, or by its frame gaining focus.
 (add-hook 'window-buffer-change-functions #'opencode--view-selected-session)
 (add-function :after after-focus-change-function #'opencode--view-selected-session)
 (add-hook 'opencode-state-change-functions #'opencode--view-finished-turn)
+(add-hook 'opencode-state-change-functions #'opencode--restore-working)
 
 ;;;; Navigating sessions
 
