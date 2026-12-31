@@ -1444,6 +1444,109 @@ Opened directly, it is answered alike, and never said deferred."
         (with-current-buffer buffer (opencode-respond))
         (should (string-search "  4. pasted!q ✓\n" (opencode-test-panel-text)))))))
 
+(defmacro opencode-test-asked (question &rest body)
+  "Run BODY with the panel asking a single choice of One and Two, or an answer typed.
+QUESTION is a plist whose properties replace that question's.  BODY
+calls `field', the text of the field, or nil once the panel went, and
+`sent', what was submitted, as (VALUE), or nil."
+  (declare (indent 1) (debug t))
+  `(with-temp-buffer
+     (let* ((question (append ,question
+                              (list :key "q0" :kind 'single :header "Way" :question "Which way?" :custom t
+                                    :options '((:label "One" :value "v1") (:label "Two" :value "v2")))))
+            (state (list :answers (vector nil) :index 0))
+            (submitted nil))
+       (cl-labels ((ask ()
+                     (opencode-question-show :questions (list question) :state state
+                                             :submit (lambda () (setq submitted t)) :dismiss #'ignore))
+                   (field ()
+                     (when-let* ((buffer (get-buffer opencode-question-buffer-name)))
+                       (with-current-buffer buffer
+                         (buffer-substring-no-properties (car opencode-question--field)
+                                                         (cdr opencode-question--field)))))
+                   (sent ()
+                     (and submitted
+                          (list (opencode-question-value question (aref (plist-get state :answers) 0))))))
+         (ignore #'field #'sent)
+         (opencode-test-with-transients (current-buffer)
+           (ask)
+           ,@body)))))
+
+(ert-deftest opencode-test-question-field-keys ()
+  "The keys of the field type and edit its text alone, and never leave it by moving nor by scrolling."
+  (let ((long (mapconcat (lambda (line) (format "Line %d of the body." line)) (number-sequence 1 60) "\n\n")))
+    (pcase-dolist (`(,keys ,text . ,question)
+                   `(("3 h i S-SPC y o" "hi yo")
+                     ("3 S-SPC a" " a")
+                     ("h i S-SPC 1 q" "hi 1q" :kind text :options nil)
+                     ;; Moving stops at the ends of the field, where numbers and letters still type.
+                     ("3 a b C-b C-b C-b 1" "1ab")
+                     ("3 a <left> <left> q" "qa")
+                     ("3 a b SPC c M-b M-b M-b 1" "1ab c")
+                     ("3 a <right> C-f 1" "a1")
+                     ("3 M-b M-f 1" "1")
+                     ("3 a b SPC c C-a M-f x C-e y" "abx cy")
+                     ;; So does deleting.
+                     ("3 a b SPC c C-a M-d x" "x c")
+                     ("3 a b C-k x" "abx")
+                     ("3 a b C-a C-k C-y C-y" "abab")
+                     ("3 a b <up> 3 C-a C-k x" "x")
+                     ("3 a b M-DEL M-DEL x" "x")
+                     ("3 DEL C-d <delete> x" "x")
+                     ("3 a b c S-<left> S-<left> DEL" "a")
+                     ("3 a b c C-x h DEL x" "x")
+                     ("3 a C-/ b" "b")
+                     ("3 a C-j b" "a\nb")
+                     ;; Scrolled away, the answer is still what is typed.
+                     ("3 h i S-SPC 1" "hi 1" :body ,long)
+                     ("3 h i M-v 1" "hi1" :body ,long)
+                     ("3 h i M-v M-v DEL" "h" :body ,long)
+                     ("3 h i M-< C-y" "hikilled" :body ,long)))
+      (ert-info ((format "Typing %s" keys))
+        (opencode-test-asked question
+          (let ((kill-ring nil) (kill-ring-yank-pointer nil)
+                (interprogram-paste-function nil) (interprogram-cut-function nil)
+                (transient-mark-mode t))
+            (kill-new "killed")
+            (opencode-test-keys keys))
+          (should (equal (field) text))
+          (should-not (sent)))))
+    ;; Scrolling did take point out of the field.
+    (opencode-test-asked (list :body long)
+      (opencode-test-keys "3 h i M-v")
+      (with-current-buffer opencode-question-buffer-name
+        (should (< (point) (car opencode-question--field))))
+      (opencode-test-keys "RET")
+      (should (equal (sent) '("hi"))))))
+
+(ert-deftest opencode-test-question-option-after-typing ()
+  "An option chosen once an answer was typed is the one sent, not what was typed."
+  (pcase-dolist (`(,keys ,value) '(("3 a b RET" "ab")
+                                   ("3 a b C-c C-c" "ab")
+                                   ("3 a b <up> RET" "v2")
+                                   ("3 a b <up> 1" "v1")
+                                   ("3 a b <up> SPC C-c C-c" "v2")
+                                   ("3 a b <up> S-SPC C-c C-c" "v2")
+                                   ("3 a b <up> C-c C-c" "ab")
+                                   ("2 " "v2")))
+    (ert-info ((format "Typing %s" keys))
+      (opencode-test-asked nil
+        (opencode-test-keys keys)
+        (should (equal (sent) (list value))))))
+  ;; One of several answers, it is sent with them.
+  (opencode-test-asked '(:kind multiple)
+    (opencode-test-keys "3 a b <up> S-SPC C-c C-c RET")
+    (should (equal (sent) '(["v2" "ab"])))))
+
+(ert-deftest opencode-test-question-asked-while-shown ()
+  "Asking again the form the panel shows keeps what is typed in its field."
+  (opencode-test-asked nil
+    (opencode-test-keys "3 a b")
+    (ask)
+    (should (equal (field) "ab"))
+    (opencode-test-keys "c RET")
+    (should (equal (sent) '("abc")))))
+
 (ert-deftest opencode-test-question-entry-before-panel ()
   "A form queued before the panel, its entry without questions, is answered in it all the same."
   (opencode-test-with-server

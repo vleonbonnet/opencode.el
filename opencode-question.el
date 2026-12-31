@@ -38,7 +38,8 @@
 ;; from question to question, keeping the answers.  q, or C-g, which
 ;; the field where an answer is typed lets through, puts the panel
 ;; away, its answers kept, C-c C-c submits them and C-c C-k dismisses
-;; the form.  On the row of one's own answer, the keys type it.
+;; the form.  While the cursor is on the row of one's own answer, the
+;; keys type it, wherever scrolling took point.
 ;;
 ;; The panel knows nothing of sessions.  It shows questions, plists
 ;; made of a form's fields (`opencode-question-from-field') or of the
@@ -610,20 +611,58 @@ choosing an option writes its rows alone."
     map)
   "Keymap of the rows of the question panel.")
 
+(defvar-keymap opencode-question-mode-map
+  :doc "Keymap of the question panel."
+  :parent special-mode-map
+  "<down>" #'opencode-question-next-row
+  "C-n" #'opencode-question-next-row
+  "n" #'opencode-question-next-row
+  "j" #'opencode-question-next-row
+  "<up>" #'opencode-question-previous-row
+  "C-p" #'opencode-question-previous-row
+  "p" #'opencode-question-previous-row
+  "k" #'opencode-question-previous-row
+  "1" #'opencode-question-pick "2" #'opencode-question-pick "3" #'opencode-question-pick
+  "4" #'opencode-question-pick "5" #'opencode-question-pick "6" #'opencode-question-pick
+  "7" #'opencode-question-pick "8" #'opencode-question-pick "9" #'opencode-question-pick
+  "RET" #'opencode-question-choose
+  "SPC" #'opencode-question-toggle
+  ;; Unbound, Emacs reads it as SPC; `special-mode-map' scrolls with it.
+  "S-SPC" nil
+  "TAB" #'opencode-question-next-question
+  "<right>" #'opencode-question-next-question
+  "<backtab>" #'opencode-question-previous-question
+  "<left>" #'opencode-question-previous-question
+  "C-c C-c" #'opencode-question-submit
+  "C-c C-k" #'opencode-question-dismiss
+  "q" #'opencode-question-later
+  ;; It puts away a question whose cursor is in the field, where q types.
+  "C-g" #'opencode-question-later)
+
+(defconst opencode-question--field-commands
+  '( self-insert-command quoted-insert newline electric-newline-and-maybe-indent open-line
+     yank yank-pop clipboard-yank transpose-chars transpose-words cycle-spacing mark-whole-buffer
+     backward-char forward-char left-char right-char backward-word forward-word left-word right-word
+     beginning-of-line end-of-line move-beginning-of-line move-end-of-line
+     delete-backward-char delete-char delete-forward-char kill-line kill-word backward-kill-word)
+  "The commands whose keys act in the panel's field alone.
+See `opencode-question-edit-field'.")
+
 (defvar opencode-question-field-map
   (let ((map (make-keymap)))
+    (set-keymap-parent map opencode-question-mode-map)
     (set-char-table-range (nth 1 map) (cons ?\s (max-char)) #'self-insert-command)
-    ;; `special-mode-map' remaps it to `undefined', a remapping all keymaps see.
-    (keymap-set map "<remap> <self-insert-command>" #'self-insert-command)
-    (keymap-set map "DEL" #'opencode-question-delete-backward)
-    (keymap-set map "C-d" #'opencode-question-delete-forward)
-    (keymap-set map "<delete>" #'opencode-question-delete-forward)
-    (keymap-set map "<left>" #'backward-char)
-    (keymap-set map "<right>" #'forward-char)
+    (dolist (command opencode-question--field-commands)
+      (keymap-set map (format "<remap> <%s>" command) #'opencode-question-edit-field))
+    (keymap-set map "DEL" #'delete-backward-char)
+    (keymap-set map "<delete>" #'delete-forward-char)
+    (keymap-set map "<left>" #'left-char)
+    (keymap-set map "<right>" #'right-char)
     map)
-  "Keymap of the panel's field, where an answer of one's own is typed.
-Its keys type; the panel's, such as RET, TAB and the arrows up and
-down, keep what was typed first.")
+  "Keymap of the panel while its cursor is on the field's row.
+An answer of one's own is typed there: its keys type and edit it; the
+panel's, such as RET, TAB and the arrows up and down, keep what was
+typed first.")
 
 (defun opencode-question--insert-row (row text)
   "Insert TEXT as ROW of the panel, its first two characters its gutter.
@@ -635,16 +674,15 @@ A click on it chooses it."
 (defun opencode-question--field-properties (row)
   "Return the text properties of the field on ROW, where an answer is typed.
 What is typed shows as typed, whatever Markdown would read in it."
-  (list 'opencode-question-row row 'inhibit-read-only t 'keymap opencode-question-field-map
+  (list 'opencode-question-row row 'inhibit-read-only t
         'field 'opencode-question 'opencode-fontify 'verbatim))
 
 (defun opencode-question--insert-field (row question state)
   "Insert ROW, the field where the answer to QUESTION is typed, STATE's text in it.
 The field is the only text of the panel that can be edited.  Emacs
 lets text be inserted where the character after it allows, and the
-character ending the field does, though it cannot be deleted itself;
-the character before the field, which cannot be deleted either, lends
-it its keys when it is empty."
+character ending the field does, though it cannot be deleted itself,
+nor can the character before the field."
   (let* ((kind (plist-get question :kind))
          (text (or (cdr state) ""))
          (chosen (and (cdr state) (eq kind 'single) (not (cl-position t (car state))))))
@@ -652,8 +690,7 @@ it its keys when it is empty."
                                 (when (eq kind 'multiple)
                                   (if (cdr state) (opencode-question--face " [x]" 'success) " [ ]")))
                         'opencode-question-row row)
-            (propertize " " 'opencode-question-row row 'read-only t 'rear-nonsticky '(read-only)
-                        'keymap opencode-question-field-map))
+            (propertize " " 'opencode-question-row row 'read-only t 'rear-nonsticky '(read-only)))
     (let ((start (point))
           end)
       (insert (apply #'propertize text (opencode-question--field-properties row)))
@@ -799,7 +836,8 @@ Its body, if shown, is the top's (see `opencode-question--write-top')."
 (defun opencode-question--set-cursor (row &optional place)
   "Put the panel's cursor on ROW, its first row when ROW is none.
 PLACE puts point there too: at the end of the field on its row, else at
-the row's start.  Point shows only in the field."
+the row's start.  Point shows only in the field, and the row decides
+what the keys do: those of `opencode-question-field-map' on the field's."
   (let* ((rows (or (opencode-question--get :rows) 0))
          (row (if (and (natnump row) (< row rows)) row 0))
          (start (opencode-question--row-start row))
@@ -814,7 +852,8 @@ the row's start.  Point shows only in the field."
         (overlay-put current 'face 'opencode-question-current)
         (when place
           (goto-char (if field (cdr opencode-question--field) start)))))
-    (setq-local cursor-type (and field t))))
+    (setq-local cursor-type (and field t))
+    (use-local-map (if field opencode-question-field-map opencode-question-mode-map))))
 
 (defun opencode-question--render (&optional same)
   "Write the panel's question, or its review, anew, the cursor on its row.
@@ -927,10 +966,12 @@ CURRENT non-nil says the panel shows it."
 (defun opencode-question--commit-field (&optional choose)
   "Keep what is typed in the panel's field as the answer of its question.
 In a single-choice question, an answer typed anew, or any when CHOOSE,
-is the one chosen, the options cleared.  Return non-nil when the
-question's state changed."
+is the one chosen, the options cleared.  A field the cursor left was
+kept then: what it still holds is no answer once an option is chosen.
+Return non-nil when the question's state changed."
   (when-let* ((field opencode-question--field)
               ((marker-buffer (car field)))
+              ((eql (opencode-question--get :cursor) (opencode-question--get :field-row)))
               (index (opencode-question--current))
               ((natnump index)))
     (with-current-buffer (marker-buffer (car field))
@@ -1086,17 +1127,24 @@ What is chosen and typed is kept."
   (interactive "p")
   (opencode-question-next-question (- (or count 1))))
 
-(defun opencode-question-delete-backward (count)
-  "Delete COUNT characters of the field before point, never more than it holds."
-  (interactive "p")
-  (when-let* ((field opencode-question--field))
-    (delete-char (- (min count (max 0 (- (point) (car field))))))))
-
-(defun opencode-question-delete-forward (count)
-  "Delete COUNT characters of the field after point, never more than it holds."
-  (interactive "p")
-  (when-let* ((field opencode-question--field))
-    (delete-char (min count (max 0 (- (cdr field) (point)))))))
+(defun opencode-question-edit-field ()
+  "Run the command the key typed runs elsewhere, in the panel's field alone.
+Point comes back to the field first, at its end, when scrolling or a
+click took it away.  The command sees nothing but the field: moving
+stops at its ends, and deleting takes no more than it holds."
+  (interactive)
+  (when-let* ((command this-original-command)
+              (field opencode-question--field))
+    (unless (<= (car field) (point) (cdr field))
+      (goto-char (cdr field)))
+    (when (and mark-active (not (<= (car field) (mark) (cdr field))))
+      (deactivate-mark))
+    (setq this-command command)
+    (with-restriction (car field) (cdr field)
+      (let ((inhibit-read-only t))
+        (condition-case nil
+            (call-interactively command)
+          ((beginning-of-buffer end-of-buffer) nil))))))
 
 (defun opencode-question-submit ()
   "Send the answers of the question panel.
@@ -1137,61 +1185,36 @@ again, saying what is wrong."
 
 ;;;;; Showing
 
-(defvar-keymap opencode-question-mode-map
-  :doc "Keymap of the question panel."
-  :parent special-mode-map
-  "<down>" #'opencode-question-next-row
-  "C-n" #'opencode-question-next-row
-  "n" #'opencode-question-next-row
-  "j" #'opencode-question-next-row
-  "<up>" #'opencode-question-previous-row
-  "C-p" #'opencode-question-previous-row
-  "p" #'opencode-question-previous-row
-  "k" #'opencode-question-previous-row
-  "1" #'opencode-question-pick "2" #'opencode-question-pick "3" #'opencode-question-pick
-  "4" #'opencode-question-pick "5" #'opencode-question-pick "6" #'opencode-question-pick
-  "7" #'opencode-question-pick "8" #'opencode-question-pick "9" #'opencode-question-pick
-  "RET" #'opencode-question-choose
-  "SPC" #'opencode-question-toggle
-  "TAB" #'opencode-question-next-question
-  "<right>" #'opencode-question-next-question
-  "<backtab>" #'opencode-question-previous-question
-  "<left>" #'opencode-question-previous-question
-  "C-c C-c" #'opencode-question-submit
-  "C-c C-k" #'opencode-question-dismiss
-  "q" #'opencode-question-later
-  ;; It puts away a question whose cursor is in the field, where q types.
-  "C-g" #'opencode-question-later)
-
 (defun opencode-question--keep-field ()
   "Give the text of the panel's field the field's properties again.
-Text yanked comes without its keys, the field's own, and must not take
-the text typed after it out of the field; text put back by undo
-comes as it was.  Its placeholder shows while it is empty."
+Text yanked comes without them, and must not take the text typed
+after it out of the field; text put back by undo comes as it was.
+Its placeholder shows while it is empty."
   (when-let* ((field opencode-question--field)
               ((marker-buffer (car field)))
               ((not opencode-question--rendering)))
     (let ((inhibit-read-only t))
-      (with-silent-modifications
-        (remove-list-of-text-properties (car field) (cdr field) '(rear-nonsticky front-sticky))
-        (add-text-properties (car field) (cdr field)
-                             (opencode-question--field-properties
-                              (get-text-property (1- (car field)) 'opencode-question-row)))))
+      ;; A command editing the field sees it alone; its row is told before it.
+      (without-restriction
+        (with-silent-modifications
+          (remove-list-of-text-properties (car field) (cdr field) '(rear-nonsticky front-sticky))
+          (add-text-properties (car field) (cdr field)
+                               (opencode-question--field-properties
+                                (get-text-property (1- (car field)) 'opencode-question-row))))))
     (opencode-question--show-placeholder)))
 
 (defun opencode-question--follow-point ()
   "Put the panel's cursor on the row a command moved point to.
-Leaving the field keeps what was typed there."
+On the field's row it stays, wherever scrolling, a search or a click
+in the text takes point: what is typed next is still the answer's.
+The keys and clicks choosing another row move it themselves."
   (when opencode-question--panel
     (opencode-question--keep-field)
-    (when-let* (((not (eq this-command 'opencode-question-click)))
+    (when-let* (((not (eql (opencode-question--get :cursor) (opencode-question--get :field-row))))
+                ((not (eq this-command 'opencode-question-click)))
                 (row (get-text-property (point) 'opencode-question-row))
                 ((not (eql row (opencode-question--get :cursor)))))
-      (if (and (eql (opencode-question--get :cursor) (opencode-question--get :field-row))
-               (opencode-question--commit-field))
-          (progn (opencode-question--put :cursor row)
-                 (opencode-question--render t))
-        (opencode-question--set-cursor row)))))
+      (opencode-question--set-cursor row))))
 
 (defun opencode-question--field-changed (beg end _length)
   "Keep the text changed between BEG and END, in the field, the field's own."
@@ -1211,7 +1234,7 @@ Leaving the field keeps what was typed there."
   "Answer the questions of an OpenCode form.
 A number chooses its row, as RET does the row of the cursor; the arrows
 move.  TAB and S-TAB go from question to question.  On the row of an
-answer of one's own, the keys type it.
+answer of one's own, the keys type it, until one of these leaves it.
 
 \\{opencode-question-mode-map}"
   (setq-local word-wrap t
@@ -1276,11 +1299,11 @@ question, so that what the user sees decides each time."
                    (selected-window)))
          (directory default-directory)
          (service (opencode-current-service)))
+    (when (and opencode-question--panel (buffer-live-p buffer))
+      (with-current-buffer buffer (opencode-question--commit-field)))
     (unless same
       (when-let* ((opencode-question--panel)
                   (closed (opencode-question--get :closed)))
-        (when (buffer-live-p buffer)
-          (with-current-buffer buffer (opencode-question--commit-field)))
         (setq opencode-question--panel nil)
         (funcall closed)))
     (setq opencode-question--panel
